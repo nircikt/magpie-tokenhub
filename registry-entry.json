@@ -1,0 +1,12 @@
+{
+  "package": "magpie-tokenhub",
+  "version": "1.0.1",
+  "name": "TokenHub",
+  "providers": [
+    "tokenhub"
+  ],
+  "summary": {
+    "en": "Unofficial magpie / OpenCode provider plugin for Tencent Cloud TokenHub (the lightai shared backend used by four product lines: orcaterm / ssl / cvm / lighthouse). 9 free models, per-agent rate-limit lane rotation (10 requests/min/agent, one shared hunyuan_ai quota pool), WeChat QR and console-cookie sign-in, SSE translation, HTTP-200 error-envelope normalization and quota reporting. Not affiliated with Tencent.",
+    "zh": "非官方 magpie / OpenCode 供应商插件：把腾讯云 TokenHub（lightai 共用后端，覆盖 orcaterm / ssl / cvm / lighthouse 四条产品线）接成 OpenAI 兼容端点。9 个免费模型、按 agent 分车道轮换限流（10 次/分/agent，共用一个 hunyuan_ai 额度池）、微信扫码与控制台 cookie 登录、SSE 翻译、HTTP 恒 200 错误信封归一与额度上报。与腾讯云官方无关。"
+  }
+}
