@@ -779,6 +779,25 @@ export function actionOf(text) {
   return match ? match[1].toLowerCase() : ""
 }
 
+/** `readWithDeadline` 的超时哨兵（不是值，是「没读到」）。 */
+const PEEK_TIMEOUT = Symbol("tokenhub.peek-timeout")
+
+/**
+ * 带硬上限的 `reader.read()`：超时返回哨兵，**不取消 reader** —— 挂着的那次 read
+ * 由 replayStream 接手（ReadableStream 的 read 请求按顺序排队，后到的会先拿到数据）。
+ */
+function readWithDeadline(reader, ms) {
+  if (!(ms > 0)) return Promise.resolve(PEEK_TIMEOUT)
+  let timer
+  const timeout = new Promise((resolve) => {
+    timer = setTimeout(() => resolve(PEEK_TIMEOUT), ms)
+    timer.unref?.()
+  })
+  return Promise.race([reader.read(), timeout]).finally(() => {
+    if (timer) clearTimeout(timer)
+  })
+}
+
 /**
  * 偷看响应体开头（直到出现第一个非空白字符）。
  *
@@ -815,14 +834,27 @@ async function peekBody(res, control = {}) {
   const MAX_PEEK_BYTES = 256
   /** SSE 必须读到**第一帧完整**（空行结尾）：意图头 / 首帧错误只能从整帧里判定 */
   const MAX_FRAME_PEEK_BYTES = 4096
+  /**
+   * 但**不能为了等第一帧把响应拖住**：真机 TTFB 已经 4–5s，宿主 `provider test` 的耐心只有
+   * 6–7s。多等一帧就可能从「正常」变成 `no answer in 6s`（2026-12-14 实测）。
+   * 所以等首帧有硬上限：超时就带着「已经读到的字节」放行，让 wire 先发 role 帧
+   * （客户端一旦收到帧就不再算「没回答」），分类留给流内逻辑。
+   */
+  const FRAME_PEEK_MS = 250
   const frameComplete = (t) => /\r?\n\r?\n/.test(t) || /\r\r/.test(t)
+  const peekStartedAt = Date.now()
+  let timedOut = false
   let peekedBytes = 0
   for (;;) {
     let step
     try {
-      step = await reader.read()
+      step = await readWithDeadline(reader, FRAME_PEEK_MS - (Date.now() - peekStartedAt))
     } catch {
       ended = true
+      break
+    }
+    if (step === PEEK_TIMEOUT) {
+      timedOut = true
       break
     }
     if (step.done) {
@@ -849,9 +881,9 @@ async function peekBody(res, control = {}) {
   }
   if (ended) {
     head += decoder.decode()
-    return { chunks, reader: null, head }
+    return { chunks, reader: null, head, timedOut }
   }
-  return { chunks, reader, head }
+  return { chunks, reader, head, timedOut }
 }
 
 /** 把偷看过的字节 + 剩余流接回去，得到一个完整的原始字节流 */
@@ -1345,30 +1377,35 @@ async function sendOnce(body, cred, prepared, state, agent) {
     })
   }
 
-  // 首帧也要有独立时钟：真机 TTFB 3–5s、首帧再多 1–2s，只有响应头 deadline 时
-  // 「头到了但正文一直不来」仍会拖过宿主 17s。总预算扣掉已用掉的建连+等头时间。
-  const peekControl = {}
-  let peeked
-  const frameBudget = firstFrameDeadlineMs()
-  const remaining = frameBudget > 0 ? frameBudget - (Date.now() - startedAt) : 0
-  try {
-    peeked = frameBudget > 0 ? await withDeadline(peekBody(res, peekControl), Math.max(1, remaining), "等待上游首帧") : await peekBody(res, peekControl)
-  } catch (err) {
-    // 放开这条上游连接（reader 还挂着就是泄漏），再回明确错误；绝不重发 POST。
-    peekControl.cancelUpstream?.()
-    if (signal?.aborted || err?.name === "AbortError") {
-      return errorResponse(499, "客户端已取消这次请求。", { code: "client_closed" })
+  const peeked = await (async () => {
+    const control = {}
+    const frameBudget = firstFrameDeadlineMs()
+    const remaining = frameBudget > 0 ? frameBudget - (Date.now() - startedAt) : 0
+    try {
+      return frameBudget > 0
+        ? await withDeadline(peekBody(res, control), Math.max(1, remaining), "等待上游首帧")
+        : await peekBody(res, control)
+    } catch (err) {
+      // 放开这条上游连接（reader 还挂着就是泄漏），再回明确错误；绝不重发 POST。
+      control.cancelUpstream?.()
+      if (signal?.aborted || err?.name === "AbortError") {
+        return errorResponse(499, "客户端已取消这次请求。", { code: "client_closed" })
+      }
+      if (err?.code === "upstream_timeout") {
+        debugLog(`first-frame deadline hit after ${Date.now() - startedAt}ms (budget=${frameBudget}ms)`)
+        return errorResponse(504, `TokenHub 上游在 ${frameBudget}ms 内没有吐出第一帧（响应头已到，正文未到）。`, {
+          code: "upstream_timeout",
+        })
+      }
+      return errorResponse(502, redactUrl(`读取上游首帧失败：${err?.message ?? err}`), { code: "upstream_unreachable" })
     }
-    if (err?.code === "upstream_timeout") {
-      debugLog(`first-frame deadline hit after ${Date.now() - startedAt}ms (budget=${frameBudget}ms)`)
-      return errorResponse(504, `TokenHub 上游在 ${frameBudget}ms 内没有吐出第一帧（响应头已到，正文未到）。`, {
-        code: "upstream_timeout",
-      })
-    }
-    return errorResponse(502, redactUrl(`读取上游首帧失败：${err?.message ?? err}`), { code: "upstream_unreachable" })
-  }
+  })()
+  if (peeked instanceof Response) return peeked
   debugUpstreamResponse(res, peeked.head, "peek")
-  const kind = headKind(peeked.head) // "undecided" 已在 peekBody 内读完，正常不会出现
+  // 首帧没等到（上游只给了头）：**不能**当空响应，直接放行给 wire —— 它会先发 role 帧，
+  // 宿主一收到帧就不再算「没回答」；真要一直没正文，还有空闲看门狗兜底。
+  const slowBody = peeked.timedOut === true && !String(peeked.head ?? "").trim()
+  const kind = slowBody ? "sse" : headKind(peeked.head) // "undecided" 已在 peekBody 内读完，正常不会出现
   const onRateLimit = () => penalizeLane(state, cred, agent)
 
   if (kind === "empty") {
