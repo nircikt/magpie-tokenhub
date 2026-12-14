@@ -489,6 +489,12 @@ Content-Type: application/json
 15. **与单产品线插件共用同一个额度池**：同时装 `magpie-orcaterm` / `magpie-ssl` 等与本插件，
     它们打的是同一个 `hunyuan_ai` 池、同样按 agent 分 10 次/分 —— 并发/重试会互相挤占。
     只想用一个 provider 时，卸掉重复的那几个。
+16. **登录方法的 `authorize` 有一次必须的往返**：二维码/会话票据只能向上游要（`startWechatLogin`
+    / `OAuthIssueAccessToken`），拿到之前没有可展示的 URL。所以它不是「零网络立刻返回」，
+    而是「一次往返后立刻返回」，上限 20s（`AbortSignal.timeout`）。网络挂死时表现为登录面板
+    空转十几秒，不是插件卡死；这一点与 SPEC 的「立刻返回」有张力，属于已知取舍。
+17. **流式 429/401 只在首帧可判**：首帧之后才发现限流/掉登录，SSE 已经开了流，只能断流 ——
+    客户端看到的是「回答中断」。非流式没有这个限制。
 
 ---
 
