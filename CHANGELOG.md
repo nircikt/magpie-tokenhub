@@ -53,7 +53,15 @@
 
 - `node --test --test-force-exit` → **312 通过 / 0 失败**（新增 `tests/redteam-2.test.mjs` 17 条）。
 - `node scripts/check.mjs` → **98 通过 / 0 警告 / 0 失败**。
-- 真机 `magpie provider test tokenhub` → `✓ chat`（连续两次）。
+- 真机 `magpie provider test tokenhub` → `✓ chat 1814 / 2228 / 3090 ms`（连续三次；修前 3.6–6.6s
+  且偶发 `no answer in 6s`）。
+
+### 补充（同日实测回归）
+
+21. **等首帧把响应拖住了**：为拿 `x-orcaterm-action` 而等「第一帧完整」时，真机 TTFB 已 4.7s、
+    首帧再等 1.7s → 越过宿主 6s 耐心，报 `no answer in 6s`。现在 `readWithDeadline()` 给偷看
+    设 **250ms 硬上限**：超时就带着已读字节放行（挂起的 read 交给 `replayStream` 按序接手），
+    wire 立刻发 role 帧，宿主不再判「没回答」；首帧在窗口内到达时，429/401 的提前定性照旧生效。
 
 ---
 
