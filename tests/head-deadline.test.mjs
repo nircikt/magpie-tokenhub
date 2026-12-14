@@ -12,6 +12,7 @@ import { __setHttpFetchForTest } from "../src/net.mjs"
 
 const ORIGINAL_DEADLINE = process.env.TOKENHUB_HEAD_DEADLINE_MS
 const ORIGINAL_INTERVAL = process.env.TOKENHUB_MIN_INTERVAL_MS
+const ORIGINAL_FRAME = process.env.TOKENHUB_FIRST_FRAME_DEADLINE_MS
 process.env.TOKENHUB_MIN_INTERVAL_MS = "0"
 
 afterEach(() => {
@@ -20,6 +21,8 @@ afterEach(() => {
   else process.env.TOKENHUB_HEAD_DEADLINE_MS = ORIGINAL_DEADLINE
   if (ORIGINAL_INTERVAL === undefined) delete process.env.TOKENHUB_MIN_INTERVAL_MS
   else process.env.TOKENHUB_MIN_INTERVAL_MS = ORIGINAL_INTERVAL
+  if (ORIGINAL_FRAME === undefined) delete process.env.TOKENHUB_FIRST_FRAME_DEADLINE_MS
+  else process.env.TOKENHUB_FIRST_FRAME_DEADLINE_MS = ORIGINAL_FRAME
 })
 
 const OAUTH = {
@@ -88,4 +91,42 @@ test("stream:true 但上游忽略 stream 回 JSON completion：转成标准 SSE�
   assert.ok(text.includes('"content":"你好呀"'), "正文必须进 chunk")
   assert.ok(text.includes("data: [DONE]"), "必须有结束帧")
   assert.ok(text.includes('"choices":[]'), "include_usage 时补 usage 帧")
+})
+
+test("响应头已到但首帧一直不来：首帧 deadline 触发 504，并放开上游 reader（不重发 POST）", async () => {
+  process.env.TOKENHUB_HEAD_DEADLINE_MS = "5000"
+  process.env.TOKENHUB_FIRST_FRAME_DEADLINE_MS = "60"
+  let calls = 0
+  let cancelled = false
+  __setHttpFetchForTest(() => {
+    calls += 1
+    // 响应头立刻到，但 body 一个字节都不吐（真机「头到了正文不来」）
+    const body = new ReadableStream({
+      start() {},
+      pull() {
+        return new Promise(() => {})
+      },
+      cancel() {
+        cancelled = true
+      },
+    })
+    return Promise.resolve(new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } }))
+  })
+  const res = await chatOnce({ model: "glm-5.3", messages: [{ role: "user", content: "hi" }], stream: true })
+  assert.equal(res.status, 504, "首帧不来必须是明确超时，不能拖到宿主放弃")
+  const payload = await res.json()
+  assert.equal(payload.error.code, "upstream_timeout")
+  assert.equal(calls, 1, "首帧超时也绝不重发 POST")
+  await new Promise((r) => setTimeout(r, 10))
+  assert.equal(cancelled, true, "超时后必须取消上游 reader，否则连接泄漏")
+})
+
+test("首帧 deadline 设 0 = 关闭：正常流不受影响", async () => {
+  process.env.TOKENHUB_HEAD_DEADLINE_MS = "0"
+  process.env.TOKENHUB_FIRST_FRAME_DEADLINE_MS = "0"
+  const sse = `data: ${JSON.stringify({ content: "关掉时钟也照常出字" })}\n\ndata: [DONE]\n\n`
+  __setHttpFetchForTest(() => Promise.resolve(new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } })))
+  const res = await chatOnce({ model: "glm-5.3", messages: [{ role: "user", content: "hi" }], stream: false })
+  assert.equal(res.status, 200)
+  assert.match((await res.json()).choices[0].message.content, /照常出字/)
 })

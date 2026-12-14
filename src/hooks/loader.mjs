@@ -178,6 +178,47 @@ function awaitResponseHead(promise, ms) {
   })
 }
 
+/**
+ * 等**首帧**（不只是响应头）的独立 deadline，默认 16s（`TOKENHUB_FIRST_FRAME_DEADLINE_MS`）。
+ *
+ * 为什么头和首帧要分开：真机（Bun + 代理）实测 TTFB 3–5s，**首帧再多 1–2s**；宿主
+ * `magpie provider test` 的耐心是 **17s**，而旧实现只有 12s 的**响应头**预算 —— 响应头在
+ * 11.9s 到、首帧再等 1.5s 就已经越过 17s，宿主报 `✗ no answer in 17s`，插件这边一个字节都还没
+ * 回。合并成「一次总预算」：头 + 首帧共用一条时钟，超时才 504 `upstream_timeout`。
+ *
+ * 16s 取值：宿主 17s 减 1s 收尾余量；正常路径 3–7s 完全够。`0` 关闭（测试用）。
+ * 命中时同样**绝不重发 POST**（请求可能已计费），只回明确错误。
+ */
+function firstFrameDeadlineMs() {
+  const n = envNumber("TOKENHUB_FIRST_FRAME_DEADLINE_MS") ?? envNumber("ORCATERM_FIRST_FRAME_DEADLINE_MS")
+  if (n !== undefined) return n
+  // 未显式设置时，至少不比「响应头 deadline」短：头预算被调大过就跟着大。
+  const head = headDeadlineMs()
+  return Math.max(head, 16_000)
+}
+
+/**
+ * 给任意 promise 套一个可关闭的 deadline。超时抛 `{ code: "upstream_timeout" }`。
+ * `deadline` 可以传 `{ at }`（绝对时刻，毫秒）或数字（相对毫秒）。
+ * 计时器 unref：任何路径都不会让 `node --test` 因为挂着计时器而不退出。
+ */
+function withDeadline(promise, deadline, what) {
+  const ms = typeof deadline === "object" && deadline !== null ? deadline.at - Date.now() : Number(deadline)
+  if (!(ms > 0)) return promise
+  let timer
+  const guard = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      const err = new Error(`${what}：${ms}ms 内没有等到（首帧总预算耗尽）`)
+      err.code = "upstream_timeout"
+      reject(err)
+    }, ms)
+    timer.unref?.()
+  })
+  return Promise.race([promise, guard]).finally(() => {
+    if (timer) clearTimeout(timer)
+  })
+}
+
 // redactUrl 由 errors.mjs 提供（SPEC 铁律 6）：抹掉 URL 查询串，避免 csrfCode 之类的派生凭据进日志
 
 /**
@@ -698,7 +739,7 @@ export function actionOf(text) {
  * 为什么必须偷看：上游错误是 **HTTP 200 + JSON 信封**（SPEC §1.2），
  * 只看 status 会把错误当正常流交给 wire 翻译，最后变成"空回复"。
  */
-async function peekBody(res) {
+async function peekBody(res, control = {}) {
   const body = res?.body
   if (!body || typeof body.getReader !== "function") {
     // 非标准响应（测试桩 / body 已被消费）：退化成整段文本
@@ -712,6 +753,14 @@ async function peekBody(res) {
   }
 
   const reader = body.getReader()
+  // 首帧 deadline 命中时上层要能**放开这条上游连接**（否则 reader 一直挂着，连接泄漏）。
+  control.cancelUpstream = () => {
+    try {
+      reader.cancel?.()
+    } catch {
+      /* reader 已释放/已关闭：忽略 */
+    }
+  }
   const chunks = []
   const decoder = new TextDecoder()
   let head = ""
@@ -1155,6 +1204,8 @@ async function sendOnce(body, cred, prepared, state, agent) {
   const RETRYABLE = /ECONNRESET|ECONNREFUSED|EPIPE|UND_ERR_SOCKET|socket connection was closed|fetch failed/i
   void RETRYABLE // 保留给将来只读 GET 出口复用；chat POST 路径绝不进入重试分支
   const MAX_FETCH_ATTEMPTS = 1 // chat POST：绝不连接级自动重试
+  // 首帧总预算的起点：响应头 + 首帧共用这一条时钟（宿主 17s 耐心，见 firstFrameDeadlineMs）。
+  const startedAt = Date.now()
   for (let attempt = 1; ; attempt++) {
     try {
       if (debugFile()) {
@@ -1226,7 +1277,28 @@ async function sendOnce(body, cred, prepared, state, agent) {
     })
   }
 
-  const peeked = await peekBody(res)
+  // 首帧也要有独立时钟：真机 TTFB 3–5s、首帧再多 1–2s，只有响应头 deadline 时
+  // 「头到了但正文一直不来」仍会拖过宿主 17s。总预算扣掉已用掉的建连+等头时间。
+  const peekControl = {}
+  let peeked
+  const frameBudget = firstFrameDeadlineMs()
+  const remaining = frameBudget > 0 ? frameBudget - (Date.now() - startedAt) : 0
+  try {
+    peeked = frameBudget > 0 ? await withDeadline(peekBody(res, peekControl), Math.max(1, remaining), "等待上游首帧") : await peekBody(res, peekControl)
+  } catch (err) {
+    // 放开这条上游连接（reader 还挂着就是泄漏），再回明确错误；绝不重发 POST。
+    peekControl.cancelUpstream?.()
+    if (signal?.aborted || err?.name === "AbortError") {
+      return errorResponse(499, "客户端已取消这次请求。", { code: "client_closed" })
+    }
+    if (err?.code === "upstream_timeout") {
+      debugLog(`first-frame deadline hit after ${Date.now() - startedAt}ms (budget=${frameBudget}ms)`)
+      return errorResponse(504, `TokenHub 上游在 ${frameBudget}ms 内没有吐出第一帧（响应头已到，正文未到）。`, {
+        code: "upstream_timeout",
+      })
+    }
+    return errorResponse(502, redactUrl(`读取上游首帧失败：${err?.message ?? err}`), { code: "upstream_unreachable" })
+  }
   debugUpstreamResponse(res, peeked.head, "peek")
   const kind = headKind(peeked.head) // "undecided" 已在 peekBody 内读完，正常不会出现
   const onRateLimit = () => penalizeLane(state, cred, agent)

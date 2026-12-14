@@ -372,6 +372,7 @@ Content-Type: application/json
 | `TOKENHUB_MAX_CONCURRENCY` / `ORCATERM_MAX_CONCURRENCY` | 同时允许几个请求在飞，clamp 到 1–4，默认 1（实测安全值；放开前自测上游对同账号并发的容忍度） |
 | `TOKENHUB_MIN_INTERVAL_MS` / `ORCATERM_MIN_INTERVAL_MS` | 覆盖单条车道的最小间隔（默认 6000ms = 10 次/分；调小等于主动撞 429） |
 | `TOKENHUB_HEAD_DEADLINE_MS` / `ORCATERM_HEAD_DEADLINE_MS`（另认 `TOKENHUB_HEAD_TIMEOUT_MS`） | 等上游**响应头**的独立 deadline，默认 12000ms（不依赖 AbortSignal：宿主经代理时偶发「连上但不给头且吞 signal」）。设 `0` 关闭；超时回 504 `upstream_timeout`，**绝不因超时重发 POST**（请求可能已计费） |
+| `TOKENHUB_FIRST_FRAME_DEADLINE_MS` / `ORCATERM_FIRST_FRAME_DEADLINE_MS` | 等上游**第一帧正文**的总预算（建连 + 等头 + 首帧共用一条时钟），默认 `max(响应头 deadline, 16000)`ms。真机 TTFB 3–5s、首帧再多 1–2s，而宿主 `provider test` 的耐心是 17s —— 只有响应头 deadline 时「头到了正文不来」仍会拖过宿主上限报 `no answer`。超时回 504 `upstream_timeout` 并取消上游 reader；设 `0` 关闭 |
 | `TOKENHUB_TOOLS_BRIDGE` / `ORCATERM_TOOLS_BRIDGE` | 工具桥档位：`off` / `safe`（默认）/ `all` |
 | `TOKENHUB_DEBUG_FILE` / `ORCATERM_DEBUG_FILE` | 把每次上游请求的 URL / 头名 / 重试次数追加写进该文件（排查宿主内连接被重置） |
 | `TOKENHUB_CONTEXT_TOKENS` / `ORCATERM_CONTEXT_TOKENS` | 统一覆盖所有模型的**声明**上下文（token）。不设则用每模型实测值（deepseek 128k / GLM 200k / Kimi·混元 256k） |

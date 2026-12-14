@@ -16,43 +16,50 @@
    12s 取值依据：正常 TTFB 实测 1–8s，留足余量又早于宿主 17s 上限。
 2. **超时绝不重发 POST**：`upstream_head_timeout` 直接返回错误信封，不走重试分支 ——
    请求可能已经到达上游并计费，重发就是双倍扣额度。与 `net.mjs` 的 `SAFE_RETRY` 同律。
+3. **响应头到了、第一帧正文一直不来**：真机 TTFB 实测 3–5s，首帧再多 1–2s，而宿主
+   `magpie provider test` 的耐心是 17s；只有 12s 的**响应头**预算时，头在 11.9s 到、
+   首帧再等 1.5s 就已越过宿主上限（`✗ no answer in 17s`，插件这边一个字节都没回）。
+   现在 `withDeadline()` 给「建连 + 等头 + 首帧」一条**共用时钟**
+   （`TOKENHUB_FIRST_FRAME_DEADLINE_MS`，默认 `max(响应头 deadline, 16000)`ms，`0` 关闭）：
+   命中回 504 `upstream_timeout`，并 `reader.cancel()` 放开上游连接（不泄漏），同样不重发 POST。
 
 ### 修复（P1）
 
-3. **`stream: true` 但上游回 JSON 完整 `chat.completion`**：以前整条流被当「非 SSE」处理，
+4. **`stream: true` 但上游回 JSON 完整 `chat.completion`**：以前整条流被当「非 SSE」处理，
    客户端拿到空回答或 502。现在 `completionToSse()` 把完整补全**翻译成标准 SSE**：
    正文进 `delta.content`、思考进 `delta.reasoning_content`、`finish_reason` 收尾，
    `stream_options.include_usage` 时补 `choices: []` 的 usage 帧，最后 `data: [DONE]`。
-4. **HTTP 200 + 成功码被误判为错误**：本仓库 CGI 接口用 `code: 0` 表成功，
+5. **HTTP 200 + 成功码被误判为错误**：本仓库 CGI 接口用 `code: 0` 表成功，
    旧的 `classifySseError` 只要看到 `code` 字段就报错，会把正常回答中途砍成 502。
    现在 `code` 为有限数且 `0 ≤ code < 400`（429 除外）一律视为成功帧；裸提示性文本帧也不算错误。
-5. **`fullContent` 与 `content` 同帧出现时拼成乱码**：按「谁包含谁」取更全的那个
+6. **`fullContent` 与 `content` 同帧出现时拼成乱码**：按「谁包含谁」取更全的那个
    （`content` 以 `fullContent` 开头 → 取 `content`；否则保留 `fullContent`），**绝不拼接**。
-6. **结构化 action 信封帧被吞成「有数据帧但没有正文」**：整帧就是一个 `{action, taskCompletion}`
+7. **结构化 action 信封帧被吞成「有数据帧但没有正文」**：整帧就是一个 `{action, taskCompletion}`
    对象时，现在用 `envelopeBody()` 抽正文（与收尾 `parseAnswerEnvelope` 同一套逻辑），
    `action: "review"` / `"ask"` 与 `TaskCompletion` 大小写都认。
-7. **`chunksOf` 的取消状态曾是模块级变量**：并发请求会互相覆盖 `cancelUpstream`。
+8. **`chunksOf` 的取消状态曾是模块级变量**：并发请求会互相覆盖 `cancelUpstream`。
    现在 `control` 块显式作参数传递，下游取消时立即取消上游 reader（不再只置标记）。
 
 ### 修复（P2）
 
-8. **`directRequest` 的建连 deadline**：只约束 TCP/TLS 握手（`connectDeadlineMs`），
+9. **`directRequest` 的建连 deadline**：只约束 TCP/TLS 握手（`connectDeadlineMs`），
    握手完成立刻清计时器 —— 整段预算会把正常的长响应砍断（800ms 整段预算实测把聊天 POST 变 502 abort）。
    抛出的错误带 `.connected`：`false` = 一个字节都没发出去（换链路重发安全），
    `true` = 请求可能已被执行（绝不重发）。
-9. **`httpFetch` 的副作用方法单次传输**：`POST`/`PATCH` 只在「可证明没发出去」时换链路；
+10. **`httpFetch` 的副作用方法单次传输**：`POST`/`PATCH` 只在「可证明没发出去」时换链路；
    `GET`/`HEAD`/`OPTIONS` 仍走 direct↔proxy 多轮。用户 abort 不计入传输失败，不翻转链路偏好。
-10. **`check.mjs` 的并发门禁与实际语义对齐**：`package.json` 的 `magpie.maxConcurrency` 是
+11. **`check.mjs` 的并发门禁与实际语义对齐**：`package.json` 的 `magpie.maxConcurrency` 是
     **静态声明恒为 1**（读不到 env）；运行时值来自 `src/context.mjs` 的 `MAX_CONCURRENCY`
     （默认 1、夹取上界 4、主名空白回退旧名），门禁用**源码正则断言**守这三条，不再要求「两处相等」。
-11. **新增 `tests/head-deadline.test.mjs`**：3 个用例锁死 ① 挂起 → 504 且只发一次 POST；
-    ② 正常快速响应不受 deadline 影响；③ `stream:true` + JSON 补全 → 标准 SSE（含 usage 帧与 `[DONE]`）。
-12. **新增 `scripts/migrate-from-orcaterm.mjs`**：把已登录的 `orcaterm` 凭据一次性复制到 `tokenhub`
+12. **新增 `tests/head-deadline.test.mjs`**：5 个用例锁死 ① 挂起 → 504 且只发一次 POST；
+    ② 正常快速响应不受 deadline 影响；③ `stream:true` + JSON 补全 → 标准 SSE（含 usage 帧与 `[DONE]`）；
+     ④ 头已到但首帧不来 → 504 且取消上游 reader；⑤ 首帧 deadline 设 0 时正常流不受影响。
+13. **新增 `scripts/migrate-from-orcaterm.mjs`**：把已登录的 `orcaterm` 凭据一次性复制到 `tokenhub`
     （同一账号、同一上游协议），支持 `--dry`，全程不打印任何凭据值。
 
 ### 验证
 
-- `node --test --test-force-exit` → **292 通过 / 0 失败**（含 wire / net / pacing / refresh /
+- `node --test --test-force-exit` → **294 通过 / 0 失败**（含 wire / net / pacing / refresh /
   loader / redteam-regression / head-deadline 七组）。
 - `node scripts/check.mjs` → **98 通过 / 0 警告 / 0 失败**。
 - 真机 `magpie plugin list` → `tokenhub (TokenHub, 9 models) signed in`。
