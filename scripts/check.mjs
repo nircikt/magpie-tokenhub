@@ -198,9 +198,11 @@ if (pkg) {
     "magpie.maxConcurrency 是 1-1000 的整数或未设置", "超出范围会被忽略", `现在是 ${mc}`)
   // 默认 1：实测并发 2 时上游 5 秒后 ECONNRESET 并发中的那个请求，改回 1 连测 6 次全过。
   // 车道轮换是**同一请求内顺序换道**，不吃并发宽度；放开走 TOKENHUB_MAX_CONCURRENCY=2..4。
-  // auth.maxConcurrency 与这里必须相等（唯一真相是 src/context.mjs 的 MAX_CONCURRENCY）。
-  ok(mc === 1, "magpie.maxConcurrency = 1（实测安全值，与 auth 声明一致）",
-    "默认值必须与 context.MAX_CONCURRENCY 相等，否则 auth 与 package 两处声明打架", `现在是 ${mc}`)
+  // ⚠ 这里只校验**静态声明**（package.json 读不到环境变量）：运行时 auth.maxConcurrency 读的是
+  //   src/context.mjs 的 MAX_CONCURRENCY，env 能临时放开到 2–4，所以「两处必须相等」不成立。
+  //   运行时那一侧的默认 1 / 上界 4 由 ⑤ 里的源码断言守着（不 import、不改 env）。
+  ok(mc === 1, "magpie.maxConcurrency = 1（静态声明恒为 1；env 只能临时放开）",
+    "静态声明必须是 1，否则与 context.MAX_CONCURRENCY 的默认值打架", `现在是 ${mc}`)
 
   // providers 段是宿主的注册面：键就是 provider id，id/name 必须自洽
   const providers = meta.providers && typeof meta.providers === "object" ? meta.providers : {}
@@ -482,6 +484,41 @@ if (ctxSrc !== null) {
   const literalCount = CONST_SPECS.length - DERIVED_KEYS.length
   ok(bad.length === 0, `${literalCount} 个必需常量都能从源码抽出（另 ${DERIVED_KEYS.length} 个派生常量单独校验）`,
     bad.join("\n      "))
+
+  // 并发运行时侧的夹取边界 —— **只读源码做正则断言**（不 import 后改 env：env 是进程级的，
+  // 改了会污染本文件里其它断言）。package.json 的静态声明恒为 1（② 已校验），这里守的是
+  // 「env 放开之后也不会越过 4、非法值一定回退 1」，README 5.5 写的就是这三条。
+  {
+    const src = CTX_CLEAN ?? ""
+    const problems = []
+    if (!/export\s+const\s+MAX_CONCURRENCY\s*=/.test(src)) {
+      problems.push("找不到 `export const MAX_CONCURRENCY`")
+    }
+    if (!/if\s*\(\s*!Number\.isFinite\(n\)\s*\|\|\s*n\s*<\s*1\s*\)\s*return\s+1\b/.test(src)) {
+      problems.push("默认/非法值必须回退 1：找不到 `if (!Number.isFinite(n) || n < 1) return 1`")
+    }
+    if (!/return\s+Math\.min\(\s*4\s*,/.test(src)) {
+      problems.push("夹取上界必须是 4（只有四条车道）：找不到 `return Math.min(4, …)`")
+    }
+    if (!/envAlias\(\s*"TOKENHUB_MAX_CONCURRENCY"\s*,\s*"ORCATERM_MAX_CONCURRENCY"\s*\)/.test(src)) {
+      problems.push("主名空白时必须回退旧名：找不到 `envAlias(\"TOKENHUB_MAX_CONCURRENCY\", \"ORCATERM_MAX_CONCURRENCY\")`")
+    }
+    ok(problems.length === 0,
+      "context.MAX_CONCURRENCY：默认/非法回退 1、夹取上界 4、主名空白回退旧名",
+      problems.join("\n      "),
+      "改 src/context.mjs 的 MAX_CONCURRENCY 时同步改这里（README 5.5 写的也是这三条）")
+  }
+
+  // auth 侧的并发必须读同一处真相（context.MAX_CONCURRENCY），不许自己写死数字
+  {
+    const authSrc = readText(join(ROOT, "src/auth.mjs"))
+    if (authSrc !== null) {
+      const clean = stripAllComments(authSrc)
+      ok(/maxConcurrency:\s*MAX_CONCURRENCY\b/.test(clean) && /import\s*\{[^}]*\bMAX_CONCURRENCY\b[^}]*\}\s*from\s*["']\.\/context\.mjs["']/.test(clean),
+        "auth.maxConcurrency 读 context.MAX_CONCURRENCY（并发只有一处真相）",
+        "auth.mjs 里必须 `import { MAX_CONCURRENCY } from \"./context.mjs\"` 并写 `maxConcurrency: MAX_CONCURRENCY`")
+    }
+  }
 } else {
   ok(false, `${CTX_REL} 存在`, "README 的端点表与硬限制表都从这里抽值")
 }
@@ -676,7 +713,8 @@ function renderUpstreamTable() {
   if (typeof C.MIN_REQUEST_INTERVAL_MS === "number") {
     const perMin = 60000 / C.MIN_REQUEST_INTERVAL_MS
     const perMinText = Number.isInteger(perMin) ? String(perMin) : perMin.toFixed(1)
-    lines.push(`| 同账号最小间隔 | \`${C.MIN_REQUEST_INTERVAL_MS}\` ms，即 \`${perMinText}\` 次每分钟每账号 | \`MIN_REQUEST_INTERVAL_MS\` |`)
+    // 间隔是按**车道**（账号 + agent）算的，四条道各有自己的窗口 —— 别再写成「每账号」
+    lines.push(`| 同车道最小间隔 | \`${C.MIN_REQUEST_INTERVAL_MS}\` ms，即 \`${perMinText}\` 次每分钟每车道（账号 + agent） | \`MIN_REQUEST_INTERVAL_MS\` |`)
   }
   for (const c of urls) {
     if (used.has(c.name)) continue
@@ -722,7 +760,8 @@ if (WRITE) {
 }
 
 if (readme !== null) {
-  // 版本号三处一致：package.json · registry-entry.json · README 抬头。手工同步必然漂移。
+  // 版本号四处一致：package.json · README 抬头 · CHANGELOG · registry-entry.json 的 version。
+  // 手工同步必然漂移。（CHANGELOG 与 registry 条目各自在下面单独校验。）
   const head = readme.match(/^>\s*`(\d+\.\d+\.\d+[^`]*)`/m)
   if (ok(Boolean(head), "README 抬头写了版本号", undefined, "形如 > `0.1.0` · provider id 固定为 …")) {
     ok(pkg ? head[1] === pkg.version : false, "README 的版本与 package.json 一致",

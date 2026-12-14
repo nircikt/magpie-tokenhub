@@ -1,6 +1,6 @@
 # 腾讯云 TokenHub · magpie / OpenCode 供应商插件
 
-> `1.0.1` · provider id 固定为 **`tokenhub`** · 展示名 **TokenHub**
+> `1.0.2` · provider id 固定为 **`tokenhub`** · 展示名 **TokenHub**
 >
 > 本文档只描述**当前代码**的行为。版本变更历史见 [`CHANGELOG.md`](./CHANGELOG.md)，
 > 各家反代仓库的方案取舍见 [`INTEGRATION.md`](./INTEGRATION.md)。
@@ -49,18 +49,21 @@ OpenAI 兼容端点，让 magpie / OpenCode 把 9 个免费模型当成一个普
 1. **四 agent 全开 + 模型 id 前缀选道**：`ssl/glm-5.3`、`cvm/TokenHub/kimi-k3`。
    显式写了前缀就 **pinned**，不自动轮转（见第 5 节）。
 2. **429 自动换道轮转**：车道键是 `账号|agent`，某条道被限流立刻换下一条
-   （顺序 `orcaterm → ssl → cvm → lighthouse`），全部撞墙才透 429，并带诊断头
-   `x-tokenhub-agents-tried` / `x-tokenhub-agent`。只在「还没往客户端写任何字节」的阶段轮转。
+   （基础顺序 `orcaterm → ssl → cvm → lighthouse`，发送前再按「冷却中 → 还要等多久」重排，
+   健康道永远排前面），全部撞墙才透 429，并带诊断头
+   `x-tokenhub-agents-tried` / `x-tokenhub-agent`。四条道**全在冷却**时立刻回 429 +
+   `Retry-After`（不干等、不二次罚）。只在「还没往客户端写任何字节」的阶段轮转。
 3. **会话 cid 按 agent 分格**（`cid-<uuid>-<agent>`）：换道不会把两条产品线的上下文串在一起。
 4. **继承 orcaterm 谱系的全部硬化**：上游 `Retry-After` 透传、chat POST 绝不做连接级重试
    （防双倍计费）、进程级 transport reset guard、终局认证码全集、429 优先于鉴权码判定、
    SSE 整行锚定 `[DONE]` + 未闭合 JSON 花括号按住、ask/review 信封解包、五模态布尔写全、
    `free:true`、URL 去查询串（`csrfCode` 是凭据派生物，绝不进日志/错误文案）。
 5. **并发默认 1（实测结论，不是保守）**：`auth.maxConcurrency` 读 `context.MAX_CONCURRENCY`，
-   默认 1、与 `package.json` 的 `magpie.maxConcurrency` 一致。实测（2026-11-30）并发 2 时
-   上游 5 秒后断连并发中的那个（ECONNRESET），改回 1 后连测 6 次全过；额度是账号级单池，
-   并发不产生额度。车道轮换是**同一请求内顺序换道**，不靠并发，所以 1 不损失轮换收益。
-   要放开就设 `TOKENHUB_MAX_CONCURRENCY=2..4`（clamp 到 1–4，四条车道封顶）。
+   默认 1，与 `package.json` 的 `magpie.maxConcurrency`（**静态声明恒为 1**）一致。
+   实测（2026-11-30）并发 2 时上游 5 秒后断连并发中的那个（ECONNRESET），改回 1 后连测 6 次全过；
+   额度是账号级单池，并发不产生额度。车道轮换是**同一请求内顺序换道**，不靠并发，所以 1 不损失轮换收益。
+   要临时放开就设 `TOKENHUB_MAX_CONCURRENCY=2..4`（夹到 4，非法值回退 1；旧名
+   `ORCATERM_MAX_CONCURRENCY` 照旧生效）。门禁只校验静态声明，细节见 5.5。
 6. **环境变量新名优先、旧名回退**：`TOKENHUB_*` 优先，`ORCATERM_*` 照旧生效（老配置不用改）。
 7. **同包四个只读 tool**：`tokenhub_models` / `tokenhub_agents` / `tokenhub_status` /
    `tokenhub_quota`，55 秒内返回、绝不抛异常、不输出任何凭据值。
@@ -91,7 +94,7 @@ magpie provider on tokenhub
 - **`plugin off/on`、重装、以及任何一次 magpie 重启，都可能把 provider 置成 `off`**，
   之后请求全部 404。每次操作完都要 `magpie provider on tokenhub` 复核。
 - 升级用固定 SHA 更稳：`magpie plugin add github:nircikt/magpie-tokenhub#<sha>`；
-  装完核对 `magpie plugin list` 显示 1.0.1（只对 pin 不对版本号时容易装到旧内容）。
+  装完核对 `magpie plugin list` 显示 1.0.2（只对 pin 不对版本号时容易装到旧内容）。
 - 重装不会丢登录态：凭据按 provider id（`tokenhub`）存。
 
 ---
@@ -198,7 +201,9 @@ tokenhub/lighthouse/glm-5.3    → agent=lighthouse
 
 ### 5.3 轮转规则（只在还没开始写字节时发生）
 
-- 尝试顺序：**首选 agent 打头**，其余按 `orcaterm → ssl → cvm → lighthouse` 补全。
+- 基础顺序：**首选 agent 打头**，其余按 `orcaterm → ssl → cvm → lighthouse` 补全；
+  真正发出去之前再按 `rankLanes()` 重排一次：**冷却中的道排最后**，其余按 `pacer.eligibleIn()`
+  （还要等多久才够一个令牌）升序，等长时保留基础顺序（稳定排序）。pinned 或关掉轮转时不重排。
 - 触发条件：该道回 `code: 429` / 限流 / 额度类文案（`isRateLimit`）。
 - **一旦开始往客户端写字节（流式响应已 return），就不再换道** —— 协议上不可能把已经发出去的
   SSE 帧撤回。轮转只发生在 peek / 聚合阶段。
@@ -212,10 +217,12 @@ tokenhub/lighthouse/glm-5.3    → agent=lighthouse
 
 - 开关：`TOKENHUB_AGENT_ROTATION=0`（或 `false` / `off`）关掉轮转，严格只走一条道。
 - 某条道被限流时只罚**这条车道**（`账号|agent`），不会把整个账号标成冷却。
-- **冷却中的道会被跳过，而不是先睡满 60 秒**：换道顺序按「最早可用」挑（`pacer.eligibleIn`
-  只读查询，不扣配额）。旧实现每次都从默认道开始、`wait()` 先睡冷却，导致上一请求刚撞墙的
-  道把下一请求拖住一分钟 —— 健康道明明立刻可用（red-protocol 实测第二次请求 sleep 60000ms）。
-  四条道全在冷却时直接回 429 + `Retry-After`（取最近一条道的剩余冷却），不再干等。
+- **冷却中的道会被跳过，而不是先睡满 60 秒**：换道顺序按「最早可用」挑（`pacer.cooling()` /
+  `pacer.eligibleIn()` 都是只读查询，不扣配额）。旧实现每次都从默认道开始、`wait()` 先睡冷却，
+  导致上一请求刚撞墙的道把下一请求拖住一分钟 —— 健康道明明立刻可用
+  （red-protocol 实测第二次请求 sleep 60000ms）。
+  四条道全在冷却时**在发请求之前**就回 429 + `Retry-After`（取最近一条道的剩余冷却），
+  不再进 `pacer.wait()` 干等；这条路径也**不二次惩罚**任何车道（冷却计时不会被重置）。
 - 全部道撞墙时的终局状态**锁定 429**，不靠错误正文重新猜：`Too busy` 这类普通文案以前会被
   降成 502 并把 `Retry-After` 一起丢掉。
 - 换道**不会**多出额度：`hunyuan_ai` 仍是账号级 1000 次/月单池。
@@ -227,16 +234,24 @@ tokenhub/lighthouse/glm-5.3    → agent=lighthouse
 
 ### 5.5 并发
 
-`auth.maxConcurrency` 与 `package.json` 的 `magpie.maxConcurrency` **必须相等**（发布门会校验），
-默认都是 **1**：
+并发有**两处声明**，含义不同，别混在一起看：
 
+| 声明 | 位置 | 值 | 门禁 |
+|---|---|---|---|
+| **静态声明** | `package.json` 的 `magpie.maxConcurrency` | **恒为 1** | `scripts/check.mjs` / `scripts/verify-release.mjs` 校验它必须等于 1 |
+| **运行时值** | `src/context.mjs` 的 `MAX_CONCURRENCY`（`auth.maxConcurrency` 读它） | 默认 **1**；env 可临时放开到 2–4 | 门禁只读源码断言「默认/非法回退 1、夹取上界 4」，**不校验运行时值** |
+
+- **静态声明恒为 1**：`package.json` 读不到环境变量，发布门校验的就是这一处。
+  旧文案写的「`auth.maxConcurrency` 与 `magpie.maxConcurrency` 两处必须相等」在 env 放开之后
+  已不成立 —— 现在只有静态声明是钉死的 1。
+- **env 只能临时放开**：`TOKENHUB_MAX_CONCURRENCY=2..4`（夹到 4：只有四条车道，超过 4 没有意义；
+  非法值或小于 1 一律回退 1）。主名是空白串时按未设处理，回退旧名 `ORCATERM_MAX_CONCURRENCY`。
 - 实测依据：并发 2 时上游 5 秒后重置并发中的那个请求（ECONNRESET），改回 1 后连测 6 次全过。
   上游额度按账号共享、与官方桌面客户端共用同一个池，并发不产生额度。
 - 车道轮换（`orcaterm` / `ssl` / `cvm` / `lighthouse`）是**同一请求内顺序换道**，
   不依赖并发 —— 并发 1 时轮换的全部收益照旧。
-- 要显式放开：`TOKENHUB_MAX_CONCURRENCY=2..4`（clamp 到 1–4）。放开前请自测：
-  上游对同一账号的并发连接容忍度有限，风险是 ECONNRESET。
-- 单账号单车道最小间隔默认 6000ms（`TOKENHUB_MIN_INTERVAL_MS` 可覆盖），
+- 放开前请自测：上游对同一账号的并发连接容忍度有限，风险是 ECONNRESET。
+- 单车道（账号 + agent）最小间隔默认 6000ms（`TOKENHUB_MIN_INTERVAL_MS` 可覆盖），
   四条道各有自己的 10 次/分窗口。
 
 ---
@@ -263,7 +278,7 @@ Content-Type: application/json
 | 默认模型 | `TokenHub/deepseek-v4-flash` | `DEFAULT_MODEL` |
 | 单次输出上限 | `max_tokens` 最多 `8096`，超出夹紧不发上游 | `MAX_TOKENS_CAP` |
 | 有效上下文 | `200000` 字符（约 20 万字符），超出丢中间 | `CONTEXT_CHARS_LIMIT` |
-| 同账号最小间隔 | `6000` ms，即 `10` 次每分钟每账号 | `MIN_REQUEST_INTERVAL_MS` |
+| 同车道最小间隔 | `6000` ms，即 `10` 次每分钟每车道（账号 + agent） | `MIN_REQUEST_INTERVAL_MS` |
 | 其他端点 | `https://lightai.cloud.tencent.com/assistant` | `BASE_V1` |
 | 其他端点 | `https://orcaterm.com` | `OAUTH_ORIGIN` |
 <!-- END GENERATED:upstream-table -->
@@ -356,6 +371,7 @@ Content-Type: application/json
 | `TOKENHUB_AGENT_ROTATION` / `ORCATERM_AGENT_ROTATION` | 429 自动换道开关：`0` / `false` / `off` 关闭（默认开）。主名是空白串时按未设处理，回退旧名 |
 | `TOKENHUB_MAX_CONCURRENCY` / `ORCATERM_MAX_CONCURRENCY` | 同时允许几个请求在飞，clamp 到 1–4，默认 1（实测安全值；放开前自测上游对同账号并发的容忍度） |
 | `TOKENHUB_MIN_INTERVAL_MS` / `ORCATERM_MIN_INTERVAL_MS` | 覆盖单条车道的最小间隔（默认 6000ms = 10 次/分；调小等于主动撞 429） |
+| `TOKENHUB_HEAD_DEADLINE_MS` / `ORCATERM_HEAD_DEADLINE_MS`（另认 `TOKENHUB_HEAD_TIMEOUT_MS`） | 等上游**响应头**的独立 deadline，默认 12000ms（不依赖 AbortSignal：宿主经代理时偶发「连上但不给头且吞 signal」）。设 `0` 关闭；超时回 504 `upstream_timeout`，**绝不因超时重发 POST**（请求可能已计费） |
 | `TOKENHUB_TOOLS_BRIDGE` / `ORCATERM_TOOLS_BRIDGE` | 工具桥档位：`off` / `safe`（默认）/ `all` |
 | `TOKENHUB_DEBUG_FILE` / `ORCATERM_DEBUG_FILE` | 把每次上游请求的 URL / 头名 / 重试次数追加写进该文件（排查宿主内连接被重置） |
 | `TOKENHUB_CONTEXT_TOKENS` / `ORCATERM_CONTEXT_TOKENS` | 统一覆盖所有模型的**声明**上下文（token）。不设则用每模型实测值（deepseek 128k / GLM 200k / Kimi·混元 256k） |
@@ -463,8 +479,11 @@ Content-Type: application/json
 13. **流式改写无法撤回**：上游 `fullContent` 若中途改写已发内容（非前缀变化），SSE 协议没有撤回帧，
     插件会把新全文整段重发一次（客户端会看到旧文本 + 完整新文本）。非流式（聚合）路径返回的是
     上游最终全文，不存在这个问题。内部状态永远以最新全文为准，不会再累加成 `abcxyzwxyzw!`。
-14. **聊天 POST 不做任何连接级重发**：`httpFetch` 只对 GET/HEAD/OPTIONS 走 direct↔proxy 多轮；
-    POST 单次传输。旧版「连接级三轮 × 两条链路」可能把同一笔聊天补全发六次（双倍计费）。
+14. **聊天 POST 只发一次**：`httpFetch` 只对 GET/HEAD/OPTIONS 走 direct↔proxy 多轮；
+    POST/PATCH **单次发送**，只有「可证明一个字节都没发出去」（TCP/TLS 建连阶段就失败，
+    `err.connected === false`）时才换链路补一次；已建连之后的 RST / 超时 / abort 一律原样抛出，
+    绝不重发。旧版「连接级三轮 × 两条链路」可能把同一笔聊天补全发六次（双倍计费）。
+    用户取消（abort）不计入传输失败，不会翻转落盘的链路偏好。
 15. **与单产品线插件共用同一个额度池**：同时装 `magpie-orcaterm` / `magpie-ssl` 等与本插件，
     它们打的是同一个 `hunyuan_ai` 池、同样按 agent 分 10 次/分 —— 并发/重试会互相挤占。
     只想用一个 provider 时，卸掉重复的那几个。
@@ -490,9 +509,10 @@ curl.exe -s -D - -o NUL -X POST http://127.0.0.1:<magpie 端口>/v1/chat/complet
 
 ### 12.2 宿主动不动退出 / 报 `socket hang up`
 
-已在谱系内修过两轮：chat POST **绝不做连接级重试**（重发等于双倍计费），
-以及进程级 transport reset guard（只吞 `ECONNRESET` / `socket hang up` 这类未捕获传输错误，
-其它异常照旧抛）。如果仍然看到 `the plugin host quit: exit status 1`，先确认装的是 1.0.1，
+已在谱系内修过两轮：chat POST **只发一次**（重发等于双倍计费；只有建连阶段就失败、
+可证明没发出去时才换链路），以及进程级 transport reset guard（只吞 `ECONNRESET` /
+`socket hang up` 这类未捕获传输错误，其它异常照旧抛）。如果仍然看到
+`the plugin host quit: exit status 1`，先确认装的是 1.0.2，
 再把 `TOKENHUB_DEBUG_FILE` 指到一个可写路径重放。
 
 ### 12.3 错误文案里出现 `?csrfCode=…`
@@ -560,7 +580,9 @@ node scripts/probe.mjs         # 需要真凭据的上游探针（会出网）
 | `src/login/*` | 微信 OAuth、cookie 解析、CDP 浏览器驱动 |
 
 `scripts/check.mjs` 卡的是**文档漂移**这类静默错误：入口只导出一个插件工厂、provider id、
-模型数 = 9、README 的两张表与源码逐字一致、版本号三处一致、敏感信息扫描。
+模型数 = 9、README 的两张表与源码逐字一致、**版本号四处一致**（`package.json` /
+README 抬头 / `CHANGELOG.md` / `registry-entry.json` 的 `version`）、并发静态声明与
+`src/context.mjs` 的夹取边界（默认 1、上界 4）、敏感信息扫描。
 抽不到值就是失败，没有默认值兜底。
 
 它查不到的三件事：真凭据打一次上游、429 真实命中、工具桥 `all` 档的远端语义。

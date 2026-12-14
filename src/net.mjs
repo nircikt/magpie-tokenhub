@@ -237,13 +237,17 @@ export function directGet(url, opts = {}) {
  *
  * @param {"POST" | "GET" | string} method 请求方法（大写化后原样发给上游）
  * @param {string | URL} url 只会是 https（http: 也兼容，走 node:http）
- * @param {{ headers?: unknown, body?: string | Buffer | Uint8Array | null, signal?: AbortSignal, timeoutMs?: number }} [opts]
+ * @param {{ headers?: unknown, body?: string | Buffer | Uint8Array | null, signal?: AbortSignal, timeoutMs?: number, connectDeadlineMs?: number, connectHost?: string }} [opts]
+ *   · `connectDeadlineMs` 只约束**建连阶段**（TCP + TLS 握手），握手完成立刻清计时器；
+ *     整段预算会把正常的长响应砍断（800ms 整段预算实测把聊天 POST 变成 502 abort）。
+ *     抛出的错误带 `.connected`：false = 一个字节都没发出去，换链路重发安全；
+ *     true = 请求可能已被上游执行，绝不重发。
  * @returns {Promise<{
  *   ok: boolean, status: number, headers: Headers,
  *   body: ReadableStream, text(): Promise<string>, json(): Promise<any>, clone(): object,
  * }>}
  */
-export function directRequest(method, url, { headers, body, signal, timeoutMs, connectHost } = {}) {
+export function directRequest(method, url, { headers, body, signal, timeoutMs, connectDeadlineMs, connectHost } = {}) {
   return new Promise((resolve, reject) => {
     let target
     try {
@@ -278,12 +282,25 @@ export function directRequest(method, url, { headers, body, signal, timeoutMs, c
     let responded = false
     /** 响应流（IncomingMessage），响应回调里赋值；onAbort 在它销毁时要用 */
     let response = null
+    /** TCP/TLS 握手是否完成：决定建连失败能否安全换链路重发 */
+    let connected = false
     /** @param {unknown} err */
     const fail = (err) => {
       if (settled) return
       settled = true
+      const e = err instanceof Error ? err : new Error(String(err))
+      e.connected = connected
+      clearConnectTimer()
       cleanupSignal()
-      reject(err instanceof Error ? err : new Error(String(err)))
+      reject(e)
+    }
+    /** 建连截止计时器（connectDeadlineMs 才用）：握手完成/失败都要清掉 */
+    let connectTimer = null
+    function clearConnectTimer() {
+      if (connectTimer) {
+        clearTimeout(connectTimer)
+        connectTimer = null
+      }
     }
 
     let req
@@ -401,6 +418,8 @@ export function directRequest(method, url, { headers, body, signal, timeoutMs, c
           // 中途 abort 时监听已经没了，连接会一直挂到 600s 空闲超时。
           responded = true
           settled = true
+          connected = true
+          clearConnectTimer()
           // 响应流结束（正常 end、断开 close、出错 error）才移除 abort 监听；
           // cleanupSignal 幂等，三个事件里先到的负责摘。
           const onStreamDone = () => cleanupSignal()
@@ -438,6 +457,32 @@ export function directRequest(method, url, { headers, body, signal, timeoutMs, c
     //   node:http 在 socket 随后被重置时把 `socket hang up` 抛成**未捕获异常**，
     //   一次就把共享插件宿主杀掉（全部 provider 一起 "plugin host quit: exit 1"）。
     req.on("error", fail)
+
+    // 建连截止（只约束 TCP/TLS 握手）：握手完成立刻清计时器，响应可以慢慢来。
+    // 这是「有副作用的 POST 也敢试直连」的前提 —— 建连失败时请求一个字节都没发出去，
+    // err.connected 保持 false，上层据此安全地换链路；整段预算会砍断正常的长响应。
+    const connectDeadline = Number(connectDeadlineMs) > 0 ? Number(connectDeadlineMs) : 0
+    req.on("socket", (socket) => {
+      const markConnected = () => {
+        connected = true
+        clearConnectTimer()
+      }
+      if (!socket.connecting) {
+        markConnected()
+        return
+      }
+      socket.once(secure ? "secureConnect" : "connect", markConnected)
+      socket.once("close", clearConnectTimer)
+    })
+    if (connectDeadline) {
+      connectTimer = setTimeout(() => {
+        connectTimer = null
+        const err = new Error(`直连建连 ${connectDeadline}ms 未完成`)
+        err.code = "ETIMEDOUT"
+        req.destroy(err)
+      }, connectDeadline)
+      connectTimer.unref?.()
+    }
 
     // AbortSignal → request.destroy()（对齐 fetch 取消语义）
     // ⚠ 用函数声明（提升）：`transport.request` 同步抛错时 catch → fail() → cleanupSignal()
@@ -653,54 +698,63 @@ export async function httpFetch(input, init = {}) {
   const url = typeof input === "string" ? input : input?.url ?? String(input)
   const method = String(init?.method ?? input?.method ?? "GET").toUpperCase()
 
-  // ── 副作用方法绝不连接级重发（red-protocol P1）： ──────────────────────────
+  // ── 副作用方法：单次传输，只在「一个字节都没发出去」时换链路 ────────────────
   // 下面 3×direct/proxy 循环是为了「连接不通」时换链路，它无法判断请求是否已被上游执行。
-  // POST 到达上游后响应头前超时/RST，再走 proxy 就是第二笔相同请求 —— 聊天补全会重复计费、
-  // 触发两次副作用。loader 的 MAX_FETCH_ATTEMPTS=1 只堵住它自己的循环，堵不住这里。
-  // 判定：POST/PATCH 单次传输（按偏好只挑一条路）；连接级重试只给 GET/HEAD 等只读方法。
+  // POST 到达上游后响应头前超时/RST，再走另一条路就是第二笔相同请求 —— 聊天补全会重复计费。
+  // 所以 POST/PATCH 只有一次真正的发送机会，换链路的前提是**可证明没发出去**：
+  //   · direct 分支由 directRequest 回报 `err.connected === false`（握手都没完成）；
+  //   · proxy 分支只看得到 fetch 的报错，用 isConnectFailure() 认「连不上代理/代理连不上」。
+  // 其它失败（socket hang up / 已 abort / 上游 reset）一律原样抛出，绝不重发。
   const SAFE_RETRY = method === "GET" || method === "HEAD" || method === "OPTIONS"
   if (!SAFE_RETRY) {
     const s0 = readState()
     const sticky0 = Number(s0.until) > Date.now() ? s0.prefer : ""
-    const prefer0 = sticky0 || "direct"
-    if (prefer0 === "proxy") {
+    // 有代理 env 时优先代理：宿主里只有代理能解析 DNS（见上方 2026-12-02 实测注释）
+    const prefer0 = sticky0 || (hasProxyEnv() ? "proxy" : "direct")
+    const order0 = prefer0 === "proxy" ? ["proxy", "direct"] : ["direct", "proxy"]
+    let lastErr = null
+    for (const via of order0) {
+      if (via === "proxy") {
+        try {
+          const r = await globalThis.fetch(input, init)
+          noteResult("proxy", true)
+          return r
+        } catch (err) {
+          lastErr = err
+          if (init?.signal?.aborted) throw err
+          // 代理连接建立失败 = 请求没到上游，可以换直连；其余情况可能是「已发出去后被断」
+          if (!isConnectFailure(err)) throw err
+          noteResult("proxy", false)
+          continue
+        }
+      }
       try {
-        const r = await globalThis.fetch(input, init)
-        noteResult("proxy", true)
+        // 只约束建连：握手完成即清计时器，响应可以慢慢来（上游 TTFB 实测 3–18 秒）
+        let ip = ""
+        try {
+          ip = await resolveViaDoH(new URL(url).hostname)
+        } catch {
+          ip = ""
+        }
+        const r = await directRequest(method, url, {
+          headers: init?.headers,
+          body: init?.body ?? null,
+          signal: init?.signal,
+          connectDeadlineMs: DIRECT_BUDGET_MS,
+          connectHost: ip || undefined,
+        })
+        noteResult("direct", true)
         return r
       } catch (err) {
-        noteResult("proxy", false)
-        throw err // 绝不换 direct 重发同一 POST
+        lastErr = err
+        if (init?.signal?.aborted) throw err
+        // connected === true：请求可能已被上游执行，绝不重发
+        if (err?.connected === true) throw err
+        noteResult("direct", false)
+        continue
       }
     }
-    const budget0 = new AbortController()
-    const timer0 = setTimeout(() => budget0.abort(), DIRECT_BUDGET_MS)
-    timer0.unref?.()
-    const signal0 =
-      init?.signal && typeof AbortSignal.any === "function"
-        ? AbortSignal.any([init.signal, budget0.signal])
-        : init?.signal
-    try {
-      let ip = ""
-      try {
-        ip = await resolveViaDoH(new URL(url).hostname)
-      } catch {
-        ip = ""
-      }
-      const r = await directRequest(method, url, {
-        headers: init?.headers,
-        body: init?.body ?? null,
-        signal: signal0,
-        connectHost: ip || undefined,
-      })
-      noteResult("direct", true)
-      return r
-    } catch (err) {
-      noteResult("direct", false)
-      throw err // 绝不换 proxy 重发同一 POST
-    } finally {
-      clearTimeout(timer0)
-    }
+    throw lastErr ?? new Error("httpFetch: 所有链路都失败了")
   }
 
   const s = readState()
@@ -752,6 +806,8 @@ export async function httpFetch(input, init = {}) {
         return r
       } catch (err) {
         lastErr = err
+        // 用户取消不是传输失败：把它算进偏好翻转会让「取消两次」把全局链路切换 10 分钟
+        if (init?.signal?.aborted) throw err
         noteResult("direct", false)
       } finally {
         clearTimeout(timer)
@@ -768,4 +824,18 @@ function isDnsError(err) {
   const code = String(err?.code ?? "")
   const msg = String(err?.message ?? err ?? "")
   return code === "ENOTFOUND" || code === "EAI_AGAIN" || /getaddrinfo|ENOTFOUND|EAI_AGAIN/.test(msg)
+}
+
+/**
+ * 这条失败是不是「连接压根没建立」（因此请求没到上游、换链路重发安全）。
+ *
+ * 反例必须排除：`socket hang up` / ECONNRESET / aborted / 5xx —— 那些说明请求可能已经
+ * 被上游执行过，重发就是第二笔。只有明确的连接失败才返回 true。
+ */
+function isConnectFailure(err) {
+  const code = String(err?.code ?? err?.cause?.code ?? "")
+  const msg = String(err?.message ?? err ?? "")
+  if (/socket hang up|ECONNRESET|EPIPE|aborted|timeout|timed out/i.test(`${code} ${msg}`)) return false
+  if (/^(ECONNREFUSED|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|EADDRNOTAVAIL|ETIMEDOUT|UND_ERR_CONNECT_TIMEOUT)$/.test(code)) return true
+  return /unable to connect|failed to connect|connect ECONNREFUSED|connection refused|getaddrinfo|proxy.*(refused|unreachable)/i.test(msg)
 }

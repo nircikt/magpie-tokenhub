@@ -189,6 +189,8 @@ function tryJson(text) {
  *   · `{"code":429,"message":"busy"}`                 → 429（触发换道）
  *   · `{"error":{"code":...,"message":...}}`          → 统一由 classifyUpstream 归一
  * 正文帧（content / fullContent / reasoningContent / choices / action …）绝不误判。
+ * 成功/心跳帧（`code:0`、`code:200`、空 message —— 本仓库 CGI 接口就用 `code:0` 表成功）
+ * 也绝不误判：把它们当错误会把正常回答中途砍成 502（review-fixes P1-2 实测）。
  */
 function classifySseError(obj) {
   if (!obj || typeof obj !== "object") return null
@@ -202,15 +204,32 @@ function classifySseError(obj) {
   if (isAuthCode(d) || isRateLimit(d) || Number(code) === 10050000 || Number(code) === 429) {
     return { ...d, code, message }
   }
-  // 其它带明确错误字段、但没有正文的帧也按错误处理
-  if ((code !== undefined || message !== undefined) && !hasBody) return d
+  // 明确的成功码不是错误：code 0 / 200 / 2xx（本仓库 CGI、`tests/methods.test.mjs` 实证）
+  const codeNum = Number(code)
+  if (code !== undefined && Number.isFinite(codeNum) && codeNum >= 0 && codeNum !== 429 && codeNum < 400) {
+    return null
+  }
+  // 只有非空 message、且没有任何 error/code 字段的裸帧也不算错误（如提示性文本帧）
+  if (d.error && (d.error.code !== undefined || d.error.message !== undefined)) return d
+  if ((code !== undefined && code !== "") || (message !== undefined && String(message) !== "")) {
+    // 带 code（哪怕是字符串形态）或非空 message 的无正文帧：交给 classifyUpstream 终判，
+    // 它认不出的 code 会归成 502 —— 但 SSE 里这是唯一能拿到显式错误的途径，宁可报错不静默。
+    return { ...d, code, message }
+  }
   return null
 }
 
 // ---- 读取上游 ---------------------------------------------------------------
 
-/** 把各种「响应体」摊成字符串块流：string / bytes / ReadableStream / Response / 迭代器。 */
-async function* chunksOf(source) {
+/**
+ * 把各种「响应体」摊成字符串块流：string / bytes / ReadableStream / Response / 迭代器。
+ *
+ * @param {any} source 响应体
+ * @param {{ cancelled?: boolean, cancelUpstream?: () => void }} [control]
+ *   客户端取消控制块，显式传入（不再用函数对象上的全局属性 —— 并发请求会互相覆盖，
+ *   见 review P2-7）。chunksOf 拿到 reader 时把 `cancelUpstream` 挂到这个块上。
+ */
+async function* chunksOf(source, control) {
   if (source == null) return
   if (typeof source === "string") {
     yield source
@@ -223,15 +242,14 @@ async function* chunksOf(source) {
   // Response 或 { body, headers }：真正的流在 .body 上（头已经被 notifyAction 读过了）
   if (typeof source.getReader !== "function" && "body" in Object(source)) {
     if (!source.body) throw emptyFailure("上游响应没有 body（空响应）")
-    yield* chunksOf(source.body)
+    yield* chunksOf(source.body, control)
     return
   }
   if (typeof source.getReader === "function") {
     const reader = source.getReader()
     // 下游 cancel 时要立刻打断悬挂的 reader.read()（red-protocol P2）：
     // 只置 control.cancelled 时，上游若不发下一块，read() 永远不返回，
-    // finally 根本执行不到 —— 连接一直挂着。control 由 readUpstream 通过 options 传入。
-    const control = chunksOf.control
+    // finally 根本执行不到 —— 连接一直挂着。control 由 readUpstream 显式传入。
     if (control) {
       control.cancelUpstream = () => {
         try {
@@ -283,7 +301,6 @@ async function* chunksOf(source) {
  * @returns {Promise<{frames: number, cancelled: boolean}>}
  */
 async function readUpstream(upstreamBody, onFrame, control) {
-  chunksOf.control = control || null // 让 chunksOf 在拿到 reader 时挂上即时取消钩子
   const decoder = new TextDecoder()
   let buf = ""
   let head = ""
@@ -314,7 +331,7 @@ async function readUpstream(upstreamBody, onFrame, control) {
   }
 
   try {
-    for await (const value of chunksOf(upstreamBody)) {
+    for await (const value of chunksOf(upstreamBody, control)) {
       // 客户端已经断开：立刻收手（chunksOf 的 finally 会把上游 reader 一起取消，
       // 否则调用方放弃之后连接还会一直挂着读下去）
       if (control?.cancelled) return { frames, cancelled: true }
@@ -341,8 +358,7 @@ async function readUpstream(upstreamBody, onFrame, control) {
     // 冲掉 TextDecoder 里剩余的多字节尾巴
     buf += decoder.decode()
   } finally {
-    chunksOf.control = null
-    /* chunksOf 自己负责释放 reader */
+    /* chunksOf 自己负责释放 reader；control 是显式参数，不再有模块级状态要清 */
   }
 
   if (buf.trim()) absorb(buf)
@@ -392,7 +408,7 @@ function fullToDelta(full, sent) {
  * @returns {{ content?: string, reasoning?: string }}
  */
 export function parseDelta(obj, state = {}) {
-  const d = unwrapFrame(obj)
+  let d = unwrapFrame(obj)
   const out = {}
   if (!d) return out
 
@@ -400,6 +416,16 @@ export function parseDelta(obj, state = {}) {
   const sentReasoning = typeof state.sentReasoning === "string" ? state.sentReasoning : ""
 
   let content = ""
+  if (typeof d.fullContent === "string" && typeof d.content === "string" && d.content) {
+    // 同帧带两个正文（review-fixes P2-5）：fullContent 可能滞后于 content。
+    //   · content 以 fullContent 开头（content 更全）→ 取 content
+    //   · fullContent 已含 content（fullContent 更全 / 增量）→ 取 fullContent
+    //   · 互不包含 → 保留 fullContent（它是「累计全文」的权威字段），不拼接：
+    //     拼接会把 content 重复进正文（wire.test.mjs 的既有契约：以 fullContent 为准）。
+    const fc = d.fullContent
+    const dc = d.content
+    if (dc.startsWith(fc)) d = { ...d, fullContent: dc }
+  }
   if (typeof d.fullContent === "string") {
     content = fullToDelta(d.fullContent, sentContent)
     // 累计全文的基准永远等于最新全文本身（red-protocol P2）：改写后仍追加旧 sent
@@ -408,6 +434,23 @@ export function parseDelta(obj, state = {}) {
   } else if (typeof d.content === "string") {
     content = d.content
   }
+
+  // 结构化信封帧（review-fixes P2-8）：整帧就是一个 action 信封对象（不是信封文本
+  // 混在 content 里）。不抽出来就是「有数据帧但没有正文」→ 收尾 502。与收尾的
+  // parseAnswerEnvelope 用同一套拼装（taskCompletion / askText / reviewText）。
+  if (!content && isActionEnvelope(d)) {
+    const body = envelopeBody(d)
+    if (body) {
+      content = body
+      state.sentContent = sentContent + body
+    }
+    const think = typeof d.thinking === "string" ? d.thinking : typeof d.Thinking === "string" ? d.Thinking : ""
+    if (think && !out.reasoning) {
+      out.reasoning = think
+      state.sentReasoning = sentReasoning + think
+    }
+  }
+
   if (content) {
     out.content = content
     if (typeof d.fullContent !== "string") state.sentContent = sentContent + content
@@ -748,6 +791,16 @@ function reviewText(obj) {
  * @param {unknown} text 累积正文（可能带 ```json 围栏）
  * @returns {{ action: string, text: string, reasoning: string } | null}
  */
+/** 信封对象 → 可读正文（parseAnswerEnvelope 与结构化帧共用；大小写都认）。 */
+function envelopeBody(obj) {
+  const action = String(obj.action ?? obj.Action ?? "").trim().toLowerCase()
+  const completion = obj.taskCompletion ?? obj.TaskCompletion
+  if (typeof completion === "string" && completion.trim()) return completion
+  if (action === "review") return reviewText(obj) || askText(obj)
+  if (action === "ask") return askText(obj)
+  return ""
+}
+
 export function parseAnswerEnvelope(text) {
   const s = defenced(text)
   if (!s.startsWith("{")) return null
@@ -760,12 +813,7 @@ export function parseAnswerEnvelope(text) {
   if (!isActionEnvelope(obj)) return null
   const action = String(obj.action ?? obj.Action ?? "").trim().toLowerCase()
   const reasoning = String(obj.thinking ?? obj.Thinking ?? "")
-  const completion = obj.taskCompletion ?? obj.TaskCompletion
-  let body = ""
-  if (typeof completion === "string" && completion.trim()) body = completion
-  else if (action === "review") body = reviewText(obj) || askText(obj)
-  else if (action === "ask") body = askText(obj)
-  return { action, text: body, reasoning }
+  return { action, text: envelopeBody(obj), reasoning }
 }
 
 /**

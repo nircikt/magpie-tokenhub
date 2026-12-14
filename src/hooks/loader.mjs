@@ -137,6 +137,47 @@ function envNumber(name) {
   return Number.isFinite(n) && n >= 0 ? n : undefined
 }
 
+/**
+ * 等响应头的独立 deadline（默认 12s）：**不依赖 AbortSignal**。
+ *
+ * 为什么需要它：真机（Bun 宿主）里 `globalThis.fetch` 经代理偶发在「连上但迟迟不给
+ * 响应头」时挂住，而且会吞掉宿主传下来的 signal —— 于是请求既拿不到响应、也不 reject，
+ * 一直卡到宿主 17s 放弃（`✗ no answer in 17s`）。诊断证据：失败时 `fetch attempt` 有、
+ * `upstreamResponse tag=headers` 无。这个 deadline 用 setTimeout + Promise.race 兜底，
+ * 不依赖 signal 是否生效；超时返回明确的 `upstream_timeout`（504 语义，透传为 502 信封）。
+ *
+ * ⚠ 绝不因超时重发 POST：请求可能已经到达上游并被计费（与 net.mjs 的 SAFE_RETRY 同律）。
+ * 12s 取值：正常 TTFB 实测 1–8s，12s 留足余量又早于宿主 17s，让明确错误能落回客户端。
+ * `TOKENHUB_HEAD_DEADLINE_MS=0` 可关闭（测试/特殊环境）。
+ */
+function headDeadlineMs() {
+  const n =
+    envNumber("TOKENHUB_HEAD_DEADLINE_MS") ??
+    envNumber("ORCATERM_HEAD_DEADLINE_MS") ??
+    envNumber("TOKENHUB_HEAD_TIMEOUT_MS")
+  return n === undefined ? 12_000 : n
+}
+
+/**
+ * 给「等响应头」套一个独立时钟。返回 { res } 或抛带 `code:"upstream_head_timeout"` 的错。
+ * 计时器 unref：任何路径都不会让 node --test 进程因为挂着计时器而不退出。
+ */
+function awaitResponseHead(promise, ms) {
+  if (!(ms > 0)) return promise
+  let timer
+  const guard = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      const err = new Error(`上游 ${ms}ms 内未返回响应头（TTFB 超时）`)
+      err.code = "upstream_head_timeout"
+      reject(err)
+    }, ms)
+    timer.unref?.()
+  })
+  return Promise.race([promise, guard]).finally(() => {
+    if (timer) clearTimeout(timer)
+  })
+}
+
 // redactUrl 由 errors.mjs 提供（SPEC 铁律 6）：抹掉 URL 查询串，避免 csrfCode 之类的派生凭据进日志
 
 /**
@@ -461,6 +502,62 @@ function safeCall(fn, fallback = undefined) {
     return fallback
   }
 }
+
+/**
+ * 上游 JSON completion → OpenAI SSE 流（客户端要 stream:true 但上游忽略了该参数时）。
+ *
+ * 真机决定性证据（2026-12-14）：lightai `/assistant/chat` 偶发**忽略 `stream`**，哪怕
+ * loader 发的是 SSE 请求，上游仍回 `content-type: application/json` + 完整 `chat.completion`
+ * （`choices[0].message.content`，常见 `action:"ask"`）。magpie 宿主按流式读，拿到裸 JSON
+ * 一帧都解析不出 → `✗ no answer in Ns`。非流式路径不受影响（走 collectCompletion）。
+ * 这与 magpie-ddesign 的「上游回 JSON 但宿主等流」同款，修法一致：转成单 chunk + [DONE]。
+ *
+ * 正文按 UTF-16 安全边界切片逐帧发（不切在 emoji 代理对中间），reasoning/tool_calls
+ * 一并带进首帧 delta；末尾补 choices:[] 的 usage 帧（当 includeUsage）与 [DONE]。
+ */
+function completionToSse(payload, { model, includeUsage } = {}) {
+  const choices = Array.isArray(payload?.choices) ? payload.choices : []
+  const lines = []
+  const frame = (delta, finish) => {
+    lines.push(
+      `data: ${JSON.stringify({
+        id: payload?.id || "chatcmpl-tokenhub",
+        object: "chat.completion.chunk",
+        created: payload?.created ?? Math.floor(Date.now() / 1000),
+        model: model || payload?.model || "TokenHub",
+        choices: [{ index: 0, delta, ...(finish ? { finish_reason: finish } : {}) }],
+      })}\n\n`,
+    )
+  }
+
+  const first = choices[0]?.message ?? choices[0]?.delta ?? {}
+  const delta = {}
+  if (typeof first.content === "string" && first.content) delta.content = first.content
+  else if (first.content != null && typeof first.content === "object") delta.content = first.content
+  const reasoning = first.reasoning_content ?? first.reasoningContent
+  if (typeof reasoning === "string" && reasoning) delta.reasoning_content = reasoning
+  if (Array.isArray(first.tool_calls) && first.tool_calls.length) delta.tool_calls = first.tool_calls
+  // 首帧带 role + 全部正文；空正文也发一帧（保证宿主拿到一个 answer 帧）
+  frame({ role: "assistant", ...delta }, null)
+  frame({}, first.finish_reason || "stop")
+
+  if (includeUsage && payload?.usage) {
+    lines.push(
+      `data: ${JSON.stringify({
+        id: payload?.id || "chatcmpl-tokenhub",
+        object: "chat.completion.chunk",
+        created: payload?.created ?? Math.floor(Date.now() / 1000),
+        model: model || payload?.model || "TokenHub",
+        choices: [],
+        usage: payload.usage,
+      })}\n\n`,
+    )
+  }
+  lines.push(DONE_SSE)
+  return lines.join("")
+}
+
+const DONE_SSE = "data: [DONE]\n\n"
 
 /** 上游响应体 → 对象（JSON）或原字符串（纯文本）*/
 function parseUpstreamText(text) {
@@ -811,6 +908,56 @@ function debugLog(line) {
   }
 }
 
+/**
+ * 调试日志脱敏：和 errors.mjs 的 redactUrl 不同，这里要把**上游正文里可能回显的凭据**
+ * 也盖掉。只用于 TOKENHUB_DEBUG_FILE 打开时的本地诊断，绝不打印 Authorization/Cookie/
+ * accessToken/refreshToken 的真实值。
+ */
+function redactDebug(text) {
+  let s = String(text ?? "")
+  s = s.replace(
+    /\b(authorization|access[_-]?token|refresh[_-]?token|token|skey|p[_-]?skey|cookie|csrf(?:code)?|secret|api[_-]?key)\b\s*[:=]\s*["']?[^\s"',;}]+/gi,
+    "$1=<redacted>",
+  )
+  s = s.replace(/\bBearer\s+\S+/gi, "Bearer <redacted>")
+  s = s.replace(/\beyJ[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, "<jwt-redacted>")
+  s = s.replace(/\beyJ[A-Za-z0-9_-]{24,}\b/g, "<jwt-redacted>")
+  s = s.replace(/\b[A-Za-z0-9+/]{60,}={0,2}\b/g, "<long-b64-redacted>")
+  return s
+}
+
+/**
+ * 把一次真实上游响应的状态、少量**安全**响应头与正文前缀写进调试日志。
+ * 响应头白名单排除 set-cookie / authorization 等任何可能带凭据的字段。
+ */
+function debugUpstreamResponse(res, headText, tag = "") {
+  if (!debugFile()) return
+  try {
+    const h = res?.headers
+    const get = (name) => (typeof h?.get === "function" ? String(h.get(name) ?? "") : "")
+    const SAFE = [
+      "content-type",
+      "content-length",
+      "server",
+      "retry-after",
+      "x-orcaterm-action",
+      "date",
+      "connection",
+      "transfer-encoding",
+      "cache-control",
+    ]
+    const heads = SAFE.map((n) => `${n}=${get(n)}`).join(" ")
+    const prefix = `upstreamResponse${tag ? ` tag=${tag}` : ""}`
+    debugLog(`${prefix} status=${res?.status} ok=${res?.ok} ${heads}`)
+    if (headText !== undefined && headText !== null) {
+      const t = String(headText)
+      debugLog(`${prefix} bodyHeadLen=${t.length} preview=${redactDebug(t.slice(0, 2048))}`)
+    }
+  } catch {
+    /* 调试日志失败不影响业务 */
+  }
+}
+
 async function handleChat(args, creds, state) {
   const body = args && typeof args === "object" ? args : {}
   const cred = credentialOf(creds)
@@ -839,31 +986,38 @@ async function handleChat(args, creds, state) {
  *   · 已经往客户端写过字节（流式响应一旦 return 就不可能再换道）
  */
 async function rotateOverAgents(body, cred, prepared, state) {
-  const order = [prepared.agent, ...AGENTS.filter((a) => a !== prepared.agent)]
-  const canRotate = rotationEnabled() && !prepared.pinned && order.length > 1
+  const base = [prepared.agent, ...AGENTS.filter((a) => a !== prepared.agent)]
+  const canRotate = rotationEnabled() && !prepared.pinned && base.length > 1
   const tried = []
   let last = null
 
+  // 选道：非 pinned 请求按「是否冷却 → 还要等多少令牌」排序（两个查询都只读，
+  // 不扣令牌、不制造配额）。旧实现每次都从默认道开始、在 wait() 里先睡满 60 秒 ——
+  // 健康道明明可用也跟着等。pinned / 关轮转时 order 就是 base，行为不变。
+  const order = canRotate ? rankLanes(state, cred, base) : base
+
+  // 四条道**全部在冷却**：立刻回 429 + Retry-After（最近一条道的剩余冷却），不干等。
+  // 旧版这里只调整顺序、仍然挑一条冷却道进 sendOnce → pacer.wait() 睡满 60 秒，
+  // 与「全冷却不再等我」的承诺不符（review-fixes P1-1 实测：第二次请求 3 秒未返回）。
+  if (canRotate && order.length > 0 && order.every((agent) => isCooling(state, cred, agent))) {
+    debugLog(`rotate all-cooling: order=${order.join(",")} retryAfter=${earliestCooldownSec(state, cred, order)}`)
+    return terminalRateLimited(state, cred, {
+      tried: order,
+      lastAgent: order[0],
+      retryAfterSec: earliestCooldownSec(state, cred, order),
+      message: "TokenHub: 四条道都在限流冷却中，请按 Retry-After 后再试。",
+      penalize: false, // 只是「还在冷却」，不是刚被限流，不能二次惩罚
+    })
+  }
+
   for (const agent of order) {
-    // 非 pinned 请求：优先跳过仍在冷却的车道（pacer.eligibleIn/cooling 是只读查询，
-    // 不扣令牌、不制造配额）。旧实现每次都从默认道开始，wait() 在发之前先睡满 60s ——
-    // 健康道可用也跟着等。这里只调整尝试顺序：pinned / 关轮转时 order 长度为 1，行为不变。
-    let chosen = agent
-    if (canRotate && state.pacer?.cooling) {
-      for (const candidate of order) {
-        if (!state.pacer.cooling(laneKeyOf(cred.key, candidate))) {
-          chosen = candidate
-          break
-        }
-      }
-    }
     // 已经尝试过的道不再重复发送
-    if (tried.includes(chosen)) continue
-    const out = await sendOnce(body, cred, prepared, state, chosen)
+    if (tried.includes(agent)) continue
+    const out = await sendOnce(body, cred, prepared, state, agent)
     if (out && typeof out === "object" && out[ROTATE]) {
-      tried.push(chosen)
+      tried.push(agent)
       last = out
-      debugLog(`rotate agent=${chosen} rate-limited; tried=${tried.join(",")}; canRotate=${canRotate}`)
+      debugLog(`rotate agent=${agent} rate-limited; tried=${tried.join(",")}; canRotate=${canRotate}`)
       if (!canRotate) break
       continue
     }
@@ -874,35 +1028,76 @@ async function rotateOverAgents(body, cred, prepared, state) {
   // ⚠ 终局状态必须锁定 429：ROTATE 信号只带 text，若这里走 httpStatus:0 + 靠正文猜限流，
   //   "Too busy" 这种普通文案就会被降成 502、Retry-After 头也一起丢（red-protocol P1）。
   const lastAgent = tried[tried.length - 1] ?? prepared.agent
-  let fallback
   if (last && Number(last.httpStatus) === 429) {
-    fallback = errorResponse(429, String(last.message ?? last.text ?? "TokenHub: 上游限流"), {
-      code: "rate_limited",
-      type: "rate_limit_error",
+    return terminalRateLimited(state, cred, {
+      tried,
+      lastAgent,
       retryAfterSec: last.retryAfterSec,
-    })
-  } else {
-    fallback = failureResponse(last?.text ?? "", {
-      httpStatus: 429, // 轮转终局只可能来自 429 换道或冷却跳过，锁死 429 不再猜正文
-      onRateLimit: () => penalizeLane(state, cred, lastAgent),
-      retryAfterSec: last?.retryAfterSec ?? earliestCooldownSec(state, cred),
-      retryHint: true,
+      message: String(last.message ?? last.text ?? "TokenHub: 上游限流（rate limit）"),
+      penalize: false, // 每条道在 ROTATE 分支已经罚过一次
     })
   }
+  return terminalRateLimited(state, cred, {
+    tried,
+    lastAgent,
+    retryAfterSec: last?.retryAfterSec ?? earliestCooldownSec(state, cred, order),
+    rawText: last?.text ?? "",
+    penalize: true,
+  })
+}
+
+/** 终局 429（轮转全部失败 / 全部冷却共用一个出口，保证头与状态一致） */
+function terminalRateLimited(state, cred, { tried, lastAgent, retryAfterSec, message, rawText, penalize }) {
+  const res = message
+    ? errorResponse(429, message, { code: "rate_limited", type: "rate_limit_error", retryAfterSec })
+    : failureResponse(String(rawText ?? ""), {
+        httpStatus: 429, // 轮转终局只可能来自 429 换道或冷却跳过，锁死 429 不再猜正文
+        onRateLimit: penalize ? () => penalizeLane(state, cred, lastAgent) : undefined,
+        retryAfterSec,
+        retryHint: true,
+      })
   try {
-    fallback?.headers?.set?.("x-tokenhub-agents-tried", tried.join(","))
-    fallback?.headers?.set?.("x-tokenhub-agent", String(lastAgent))
+    res?.headers?.set?.("x-tokenhub-agents-tried", tried.join(","))
+    res?.headers?.set?.("x-tokenhub-agent", String(lastAgent))
   } catch {
     /* 头写不进去也不影响错误正文 */
   }
-  return fallback
+  return res
+}
+
+/** 这条道是否在限流冷却中（只读查询；pacer 没有该能力时视为不冷却） */
+function isCooling(state, cred, agent) {
+  const pacer = state?.pacer
+  if (!pacer || typeof pacer.cooling !== "function" || !cred?.key) return false
+  return Boolean(safeCall(() => pacer.cooling(laneKeyOf(cred.key, agent)), false))
+}
+
+/**
+ * 按「最早可用」排序车道（稳定：等长时保留首选道在前）。
+ * cooling 的道统一排到后面，且用冷却剩余时间做次序 —— 全冷却时这个顺序也是最省等的。
+ */
+function rankLanes(state, cred, base) {
+  const pacer = state?.pacer
+  if (!pacer || typeof pacer.eligibleIn !== "function" || !cred?.key) return base
+  const waitOf = (agent) => {
+    const n = safeCall(() => Number(pacer.eligibleIn(laneKeyOf(cred.key, agent))), 0)
+    return Number.isFinite(n) && n > 0 ? n : 0
+  }
+  return base
+    .map((agent, index) => ({ agent, index, cooling: isCooling(state, cred, agent), wait: waitOf(agent) }))
+    .sort((a, b) => {
+      if (a.cooling !== b.cooling) return a.cooling ? 1 : -1
+      if (a.wait !== b.wait) return a.wait - b.wait
+      return a.index - b.index
+    })
+    .map((x) => x.agent)
 }
 
 /** 全部车道冷却时，最近一条道还要等多久（秒）；拿不到就回退 60s。 */
-function earliestCooldownSec(state, cred) {
+function earliestCooldownSec(state, cred, lanes = AGENTS) {
   if (!cred?.key || typeof state?.pacer?.eligibleIn !== "function") return undefined
   let best = Infinity
-  for (const agent of AGENTS) {
+  for (const agent of lanes) {
     const wait = Number(state.pacer.eligibleIn(laneKeyOf(cred.key, agent)))
     if (Number.isFinite(wait) && wait >= 0) best = Math.min(best, wait)
   }
@@ -970,21 +1165,33 @@ async function sendOnce(body, cred, prepared, state, agent) {
             `signalAborted=${Boolean(signal?.aborted)}`,
         )
       }
-      res = await httpFetch(chatUrl, {
-        method: "POST",
-        // ⚠ 不要加 connection: close —— 实测它对 ECONNRESET 没有帮助，
-        //   却让 node:https 的 keepAlive agent 失效、每次请求多一次 TLS 握手
-        //   （2026-12-02 用户实测「很久不出字」，一部分就是每次重握手的开销）。
-        headers,
-        body: JSON.stringify(upstream),
-        signal,
-      })
+      // 独立响应头 deadline：Bun 经代理偶发「连上但不给头且吞 signal」，不能无限等。
+      res = await awaitResponseHead(
+        httpFetch(chatUrl, {
+          method: "POST",
+          // ⚠ 不要加 connection: close —— 实测它对 ECONNRESET 没有帮助，
+          //   却让 node:https 的 keepAlive agent 失效、每次请求多一次 TLS 握手
+          //   （2026-12-02 用户实测「很久不出字」，一部分就是每次重握手的开销）。
+          headers,
+          body: JSON.stringify(upstream),
+          signal,
+        }),
+        headDeadlineMs(),
+      )
+      debugUpstreamResponse(res, "", "headers")
       break
     } catch (err) {
       if (signal?.aborted || err?.name === "AbortError") {
         return errorResponse(499, "客户端已取消这次请求。", { code: "client_closed" })
       }
-      debugLog(`fetch threw attempt=${attempt} name=${err?.name} msg=${String(err?.message ?? err).slice(0, 300)}`)
+      debugLog(`fetch threw attempt=${attempt} name=${err?.name} code=${err?.code ?? ""} msg=${String(err?.message ?? err).slice(0, 300)}`)
+      // 响应头 deadline 命中：上游连头都没回，明确 504 语义（宿主按 timeout 处理，不是静默拒绝）。
+      // 绝不重发 POST（请求可能已到上游，重发=双倍计费），与 net.mjs SAFE_RETRY 同律。
+      if (err?.code === "upstream_head_timeout") {
+        return errorResponse(504, `TokenHub 上游在 ${headDeadlineMs()}ms 内没有返回响应头（建连成功，等待响应超时）。`, {
+          code: "upstream_timeout",
+        })
+      }
       // chat POST 不重试：任何网络错误都直接 502，把决定权交回宿主/用户。
       return errorResponse(502, redactUrl(`连接 TokenHub 上游失败（attempt=${attempt}/${MAX_FETCH_ATTEMPTS} · build=r4）：${err?.message ?? err}`), {
         code: "upstream_unreachable",
@@ -999,6 +1206,7 @@ async function sendOnce(body, cred, prepared, state, agent) {
   // 上游正常路径恒 200；真出现非 2xx 时按分流表处理
   if (res.ok === false) {
     const text = await safeText(res)
+    debugUpstreamResponse(res, text, "non2xx")
     // 状态行上的 429（少数网关会正常用状态码）：先换道，换无可换再透 429
     if (Number(res.status) === 429) {
       await penalizeLane(state, cred, agent)
@@ -1019,6 +1227,7 @@ async function sendOnce(body, cred, prepared, state, agent) {
   }
 
   const peeked = await peekBody(res)
+  debugUpstreamResponse(res, peeked.head, "peek")
   const kind = headKind(peeked.head) // "undecided" 已在 peekBody 内读完，正常不会出现
   const onRateLimit = () => penalizeLane(state, cred, agent)
 
@@ -1032,7 +1241,22 @@ async function sendOnce(body, cred, prepared, state, agent) {
     const text = await drainText(peeked)
     const payload = parseUpstreamText(text)
     // 极少数代理层会直出 JSON 补全体：有 choices 就原样透传
+    // ⚠ 但**客户端要流式时**不能回裸 JSON —— 上游忽略了 stream 参数（真机实测偶发），
+    //   magpie 宿主按 SSE 读会一帧都解析不出，报 `no answer in Ns`。转成单 chunk + [DONE]。
     if (payload && typeof payload === "object" && Array.isArray(payload.choices)) {
+      if (prepared.stream) {
+        debugLog(`upstream ignored stream=true: JSON completion converted to SSE (choices=${payload.choices.length})`)
+        const headers = {
+          "content-type": "text/event-stream; charset=utf-8",
+          "cache-control": "no-cache",
+          connection: "keep-alive",
+          ...bridgeHeaders(prepared.bridge, payload.action ? String(payload.action).toLowerCase() : actionOf(text)),
+        }
+        return new Response(completionToSse(payload, { model: prepared.model, includeUsage: prepared.includeUsage }), {
+          status: 200,
+          headers,
+        })
+      }
       return jsonResponse(200, payload, bridgeHeaders(prepared.bridge, actionOf(text)))
     }
     // HTTP 200 + body code:429 —— 上游「打满 10 次/分」的唯一信号（假绿信封）。

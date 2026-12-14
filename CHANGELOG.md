@@ -1,3 +1,64 @@
+## 1.0.2 — 2026-12-14
+
+**真机 502 / `no answer in 17s` 根因收口**。1.0.1 之后用户在真机（Bun 宿主 + 代理）上仍偶发
+`magpie provider test tokenhub` 失败；本轮按「响应头挂起」「上游忽略 stream」两条实测症状修掉根因，
+并补齐 292 个单测与 98 项自检。
+
+### 修复（P0，真机症状）
+
+1. **等响应头无限挂起 → 宿主 17s 报 `no answer`**：Bun 宿主经代理偶发「TCP/TLS 连上了，
+   但上游迟迟不给响应头，且宿主传下来的 `AbortSignal` 被吞」。此时请求既不返回也不 reject，
+   诊断日志里只有 `fetch attempt`、没有 `upstreamResponse tag=headers`，一直拖到宿主放弃。
+   现在 `awaitResponseHead()` 给「等头」套一个**独立时钟**（`setTimeout` + `Promise.race`，
+   不依赖 signal 是否生效）：默认 12000ms（`TOKENHUB_HEAD_DEADLINE_MS`，旧名
+   `ORCATERM_HEAD_DEADLINE_MS`，另认 `TOKENHUB_HEAD_TIMEOUT_MS`；`0` 关闭）。
+   命中时回 **504 `upstream_timeout`**（明确错误，不再是静默超时）。
+   12s 取值依据：正常 TTFB 实测 1–8s，留足余量又早于宿主 17s 上限。
+2. **超时绝不重发 POST**：`upstream_head_timeout` 直接返回错误信封，不走重试分支 ——
+   请求可能已经到达上游并计费，重发就是双倍扣额度。与 `net.mjs` 的 `SAFE_RETRY` 同律。
+
+### 修复（P1）
+
+3. **`stream: true` 但上游回 JSON 完整 `chat.completion`**：以前整条流被当「非 SSE」处理，
+   客户端拿到空回答或 502。现在 `completionToSse()` 把完整补全**翻译成标准 SSE**：
+   正文进 `delta.content`、思考进 `delta.reasoning_content`、`finish_reason` 收尾，
+   `stream_options.include_usage` 时补 `choices: []` 的 usage 帧，最后 `data: [DONE]`。
+4. **HTTP 200 + 成功码被误判为错误**：本仓库 CGI 接口用 `code: 0` 表成功，
+   旧的 `classifySseError` 只要看到 `code` 字段就报错，会把正常回答中途砍成 502。
+   现在 `code` 为有限数且 `0 ≤ code < 400`（429 除外）一律视为成功帧；裸提示性文本帧也不算错误。
+5. **`fullContent` 与 `content` 同帧出现时拼成乱码**：按「谁包含谁」取更全的那个
+   （`content` 以 `fullContent` 开头 → 取 `content`；否则保留 `fullContent`），**绝不拼接**。
+6. **结构化 action 信封帧被吞成「有数据帧但没有正文」**：整帧就是一个 `{action, taskCompletion}`
+   对象时，现在用 `envelopeBody()` 抽正文（与收尾 `parseAnswerEnvelope` 同一套逻辑），
+   `action: "review"` / `"ask"` 与 `TaskCompletion` 大小写都认。
+7. **`chunksOf` 的取消状态曾是模块级变量**：并发请求会互相覆盖 `cancelUpstream`。
+   现在 `control` 块显式作参数传递，下游取消时立即取消上游 reader（不再只置标记）。
+
+### 修复（P2）
+
+8. **`directRequest` 的建连 deadline**：只约束 TCP/TLS 握手（`connectDeadlineMs`），
+   握手完成立刻清计时器 —— 整段预算会把正常的长响应砍断（800ms 整段预算实测把聊天 POST 变 502 abort）。
+   抛出的错误带 `.connected`：`false` = 一个字节都没发出去（换链路重发安全），
+   `true` = 请求可能已被执行（绝不重发）。
+9. **`httpFetch` 的副作用方法单次传输**：`POST`/`PATCH` 只在「可证明没发出去」时换链路；
+   `GET`/`HEAD`/`OPTIONS` 仍走 direct↔proxy 多轮。用户 abort 不计入传输失败，不翻转链路偏好。
+10. **`check.mjs` 的并发门禁与实际语义对齐**：`package.json` 的 `magpie.maxConcurrency` 是
+    **静态声明恒为 1**（读不到 env）；运行时值来自 `src/context.mjs` 的 `MAX_CONCURRENCY`
+    （默认 1、夹取上界 4、主名空白回退旧名），门禁用**源码正则断言**守这三条，不再要求「两处相等」。
+11. **新增 `tests/head-deadline.test.mjs`**：3 个用例锁死 ① 挂起 → 504 且只发一次 POST；
+    ② 正常快速响应不受 deadline 影响；③ `stream:true` + JSON 补全 → 标准 SSE（含 usage 帧与 `[DONE]`）。
+12. **新增 `scripts/migrate-from-orcaterm.mjs`**：把已登录的 `orcaterm` 凭据一次性复制到 `tokenhub`
+    （同一账号、同一上游协议），支持 `--dry`，全程不打印任何凭据值。
+
+### 验证
+
+- `node --test --test-force-exit` → **292 通过 / 0 失败**（含 wire / net / pacing / refresh /
+  loader / redteam-regression / head-deadline 七组）。
+- `node scripts/check.mjs` → **98 通过 / 0 警告 / 0 失败**。
+- 真机 `magpie plugin list` → `tokenhub (TokenHub, 9 models) signed in`。
+
+---
+
 ## 1.0.1 — 2026-12-14
 
 **红队多智能体对抗审查后的收口版本**：修掉 1.0.0 的 1 个 P0 契约冲突、5 个 P1 协议回归、
@@ -42,8 +103,40 @@
    不会切出 `w` 这种错位片段。
 10. **下游取消不取消悬挂的上游读取**：`cancel()` 只置标记，`reader.read()` 悬挂时永远不返回。
     现在 `control.cancelUpstream()` 立即取消上游 reader（生成器 finally 照旧兜底）。
-11. **发布门**：`registry-entry.json` 的 `version` 不再参与「四处一致」校验（社区 registry 的
-    白名单不含该字段，投稿前删掉即可）；`spec` 门接受 `#<7–40 位 sha>` 固定版本。
+11. **发布门**：`registry-entry.json` 的 `version` **必须**与 `package.json` 一致 ——
+    `scripts/verify-release.mjs` 门① 与 `scripts/check.mjs` ⑦ 都会校验它。
+    （早先这条写的是「`version` 不再参与四处一致校验」，与实现相反，本轮改回：社区 registry 的
+    白名单若不含该字段，投稿前删掉即可，但本仓库自检期间它必须对得上。）
+    `spec` 门接受 `#<7–40 位 sha>` 固定版本，也接受直接传一个 spec 文件路径（路径不存在时按 skip 记）。
+
+### 修复（第二轮红队复测，仍属 1.0.1）
+
+12. **四条道全冷却时仍然干等 60 秒**：旧实现只把冷却道排到后面，全冷却时照样挑一条进
+    `sendOnce` → `pacer.wait()` 睡满冷却（review-fixes P1-1 实测：第二次请求 3 秒未返回）。
+    现在 `rotateOverAgents` 在**发请求之前**判定「全部冷却」，立刻回 429 + `Retry-After`
+    （取最近一条道的剩余冷却）+ `x-tokenhub-agents-tried`，并且 `penalize: false`
+    —— 只是「还在冷却」，不二次罚任何车道（冷却计时不会被重置）。
+13. **选道只看「是否冷却」，不看「还要等多久」**：新增 `rankLanes()`（cooling → `eligibleIn` 升序，
+    等长稳定排序）+ `isCooling()`。令牌桶没冷却但 `eligibleIn > 0` 的道，排在
+    `eligibleIn === 0` 的道之后；健康道永远先打。
+14. **POST 单次发送的边界写死**：`directRequest` 新增 `connectDeadlineMs`（只约束 TCP/TLS 建连，
+    握手完成立刻清计时器；旧的整段 800ms 预算会把正常的长响应砍成 502 abort），错误对象带
+    `.connected`。`httpFetch` 的 POST/PATCH 只有在 `err.connected === false`
+    （一个字节都没发出去）时才换链路补一次；`connected === true`（socket hang up / RST / 超时）
+    一律原样抛出，绝不重发；代理侧用 `isConnectFailure()` 认「连不上」。
+    有代理 env 时默认 prefer proxy（宿主里只有代理能解析 DNS）。用户取消（abort）不再计入
+    传输失败，不翻转落盘的链路偏好。
+15. **SSE 成功帧被当错误**：`classifySseError` 不再把 `{"code":0}` / `{"code":0,"message":"ok"}` /
+    `{"message":""}` 判成错误（本仓库 CGI 用 `code:0` 表成功）。这些帧混在正常正文里时，
+    `collectCompletion` 照常返回正文，不再把回答中途砍成 502。
+16. **同帧 `content` + `fullContent` 与结构化信封帧**：`parseDelta` 在 content 以 fullContent 开头时
+    取 content（更全，不丢尾部），否则以 fullContent 为准（不重复）；整帧就是
+    `{"action":…}` 的结构化信封走 `envelopeBody()` 抽 `taskCompletion` / `askText` / `reviewText`，
+    不再落成「有数据帧但没有正文」的 502。
+17. **文档与门禁对齐**：README 的「版本号三处一致」改为**四处**（`package.json` / README 抬头 /
+    CHANGELOG / `registry-entry.json` 的 `version`）；并发改成「静态声明恒为 1、env 可临时放开到
+    2–4、门禁只校验静态声明」，`scripts/check.mjs` 与 `scripts/verify-release.mjs` 额外读源码断言
+    `MAX_CONCURRENCY` 的夹取上界是 4、默认/非法回退 1。
 
 ## 1.0.0 — 2026-12-14
 

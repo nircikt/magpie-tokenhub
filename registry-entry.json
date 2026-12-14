@@ -1,6 +1,6 @@
 {
   "package": "magpie-tokenhub",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "name": "TokenHub",
   "providers": [
     "tokenhub"
