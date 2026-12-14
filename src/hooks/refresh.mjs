@@ -201,7 +201,7 @@ function refreshFailure(err, original) {
  * }} [options]
  * @returns {Promise<any>} **合并**后的完整 creds（永远返回对象，不会 undefined）
  */
-export async function refreshAccount(creds, options = {}) {
+async function refreshOnce(creds, options = {}) {
   const original = creds && typeof creds === "object" ? creds : {}
   const { fetchImpl, now = Date.now, base, force = false } = options
   const kind = kindOf(original)
@@ -288,6 +288,59 @@ export async function refreshAccount(creds, options = {}) {
     }
     return refreshFailure(err, original)
   }
+}
+
+/**
+ * 失败退避窗口：同一账号续期失败后 30 秒内不再出网。
+ *
+ * 为什么必须退避：宿主在 token 临期时每次请求都可能顺手调一次 refresh，上游一抖，
+ * 5 次刷新就是 5 次请求 —— 正好撞上「10 次/分/agent」的限流（红队 rt-auth P2-7 实测
+ * 连调 5 次出网 5 次，`lastRefreshAt` 写了却没人读）。
+ */
+export const REFRESH_BACKOFF_MS = 30_000
+
+/** 同一账号的并发刷新复用同一个 promise（见 refreshAccount 注释）。 */
+const inFlight = new Map()
+
+/** 去重键：优先账号身份；没有身份才退回凭据本身。 */
+function refreshKeyOf(original, kind) {
+  const meta = original?.metadata && typeof original.metadata === "object" ? original.metadata : {}
+  const id = String(meta.openid ?? original?.uid ?? original?.accountId ?? "")
+  if (id) return `${kind}:${id}`
+  return `${kind}:${String(refreshTokenOf(original) ?? sessionOf(original) ?? tokenOf(original) ?? "")}`
+}
+
+/**
+ * 续期（对外的唯一入口）。
+ *
+ * ⚠ 两道护栏，都是「同一账号」维度的：
+ *   ① **单飞**：refreshToken 用一次即轮换，两个并发刷新同时用同一个 refreshToken，
+ *      一个成功一个必被判 `INVALID_REFRESH_TOKEN` → 账号被标 expired，用户被迫重扫
+ *      （红队 rt-auth P1-4 实测：上游调用 2 次、第二次 rejected signIn=expired）。
+ *   ② **失败退避**：刚失败过就复用上次结论，不再出网（见 REFRESH_BACKOFF_MS）。
+ */
+export async function refreshAccount(creds, options = {}) {
+  const original = creds && typeof creds === "object" ? creds : {}
+  const kind = kindOf(original)
+  const nowFn = typeof options.now === "function" ? options.now : Date.now
+
+  if (kind === "cookie") return refreshOnce(original, options)
+
+  const meta = original.metadata && typeof original.metadata === "object" ? original.metadata : {}
+  const lastAt = Number(meta.lastRefreshAt ?? 0)
+  if (!options.force && meta.lastRefreshError && lastAt > 0 && nowFn() - lastAt < REFRESH_BACKOFF_MS) {
+    return mergeCreds(original, {})
+  }
+
+  const key = refreshKeyOf(original, kind)
+  const pending = inFlight.get(key)
+  if (pending && !options.force) return pending
+
+  const run = refreshOnce(original, options).finally(() => {
+    if (inFlight.get(key) === run) inFlight.delete(key)
+  })
+  if (!options.force) inFlight.set(key, run)
+  return run
 }
 
 /**

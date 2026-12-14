@@ -39,12 +39,29 @@ test("默认参数：回令牌间隔 = MIN_REQUEST_INTERVAL_MS，桶容量 = 一
   assert.ok(Math.abs(MIN_REQUEST_INTERVAL_MS - 6000) < 1, "默认间隔应仍是 6000ms")
 })
 
-test("第 11 次开始才需要等，且等待约等于一个回令牌间隔", async () => {
+test("第 11 次必须等满滚动窗口（上游是 10 次/滚动 60s，不是 10+回填）", async () => {
   const c = fakeClock()
   const p = createPacer({ now: c.now, sleep: c.sleep })
   for (let i = 0; i < 10; i++) await p.wait("k")
+  assert.equal(c.totalSlept(), 0, "前 10 次是突发额度，不该睡")
   await p.wait("k") // 第 11 个
-  assert.ok(c.totalSlept() >= 5900 && c.totalSlept() <= 6100, `等待应约 6000ms，实际 ${c.totalSlept()}`)
+  // 旧实现只等一个回令牌间隔（6000ms）→ 第一个滚动分钟放行 20 次 = 上游配额 2 倍，
+  // 429 是必然（红队 rt-auth P2-5 实测）。现在必须等最早那次滑出窗口。
+  assert.ok(c.totalSlept() >= 59_900 && c.totalSlept() <= 60_100, `等待应约 60000ms，实际 ${c.totalSlept()}`)
+})
+
+test("滚动窗口：任意 60s 内放行不超过 10 次", async () => {
+  const c = fakeClock()
+  const p = createPacer({ now: c.now, sleep: c.sleep })
+  const at = []
+  for (let i = 0; i < 25; i++) {
+    await p.wait("k")
+    at.push(c.now())
+  }
+  for (const start of at) {
+    const inWindow = at.filter((t) => t >= start && t < start + 60_000).length
+    assert.ok(inWindow <= 10, `从 ${start}ms 起的 60s 内放行了 ${inWindow} 次（上限 10）`)
+  }
 })
 
 test("按 key 分桶：A 号桶空了不影响 B 号突发", async () => {
@@ -95,13 +112,13 @@ test("冷却期间桶按流逝时间回满，冷却一结束就能突发", async
   assert.equal(c.totalSlept(), before, "冷却结束后应能立刻再用（桶已回满）")
 })
 
-test("可注入自定义间隔与容量", async () => {
+test("可注入自定义容量：容量按滚动窗口计（cap=2 → 第三次等满窗口）", async () => {
   const c = fakeClock()
   const p = createPacer({ now: c.now, sleep: c.sleep, minIntervalMs: 1000, capacity: 2 })
   await p.wait("k")
   await p.wait("k")
-  await p.wait("k") // 第三个要等约 1000ms
-  assert.ok(c.totalSlept() >= 900 && c.totalSlept() <= 1100, `实际 ${c.totalSlept()}`)
+  await p.wait("k") // 第三个要等滚动窗口空出位置
+  assert.ok(c.totalSlept() >= 59_900, `实际 ${c.totalSlept()}`)
 })
 
 test("没有 key 的调用共用同一个桶", async () => {
@@ -154,11 +171,11 @@ test("按「账号|agent」分车道：A 号 orcaterm 桶空时，A 号 ssl 立�
   await p.wait(laneKeyOf("B", "orcaterm"))
   assert.equal(c.totalSlept(), 0, "B 号的 orcaterm 车道也不该被 A 号拖慢")
 
-  // 回到 A 号 orcaterm：仍要等一个回令牌间隔 —— 证明「分车道」不是「不分桶」
+  // 回到 A 号 orcaterm：仍要等滚动窗口空出位置 —— 证明「分车道」不是「不分桶」
   await p.wait(laneOrcaterm)
   assert.ok(
-    c.totalSlept() >= 5900 && c.totalSlept() <= 6100,
-    `A 号 orcaterm 车道应等约 6000ms，实际 ${c.totalSlept()}`,
+    c.totalSlept() >= 59_900,
+    `A 号 orcaterm 车道应等满滚动窗口，实际 ${c.totalSlept()}`,
   )
   assert.equal(c.naps.length, 1, "整个过程只该在 orcaterm 车道上睡过一次（别的车道没被拖慢）")
 })

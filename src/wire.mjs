@@ -415,24 +415,21 @@ export function parseDelta(obj, state = {}) {
   const sentContent = typeof state.sentContent === "string" ? state.sentContent : ""
   const sentReasoning = typeof state.sentReasoning === "string" ? state.sentReasoning : ""
 
+  // ⚠ 空串不是「最新全文」：上游的收尾/心跳帧会带 `"fullContent":""`（`reasoningContent`
+  //   恒为 ""，说明这套结构体不做 omitempty）。把它当权威全文会把累积器清空 ——
+  //   非流式静默只剩最后一帧、流式在已发正文后断流报「空回复」（红队 rt-stream D1）。
+  const full = typeof d.fullContent === "string" && d.fullContent !== "" ? d.fullContent : undefined
+  const piece = typeof d.content === "string" ? d.content : undefined
+
   let content = ""
-  if (typeof d.fullContent === "string" && typeof d.content === "string" && d.content) {
-    // 同帧带两个正文（review-fixes P2-5）：fullContent 可能滞后于 content。
-    //   · content 以 fullContent 开头（content 更全）→ 取 content
-    //   · fullContent 已含 content（fullContent 更全 / 增量）→ 取 fullContent
-    //   · 互不包含 → 保留 fullContent（它是「累计全文」的权威字段），不拼接：
-    //     拼接会把 content 重复进正文（wire.test.mjs 的既有契约：以 fullContent 为准）。
-    const fc = d.fullContent
-    const dc = d.content
-    if (dc.startsWith(fc)) d = { ...d, fullContent: dc }
-  }
-  if (typeof d.fullContent === "string") {
-    content = fullToDelta(d.fullContent, sentContent)
-    // 累计全文的基准永远等于最新全文本身（red-protocol P2）：改写后仍追加旧 sent
+  if (full !== undefined) {
+    const candidate = pickFuller(full, piece, sentContent)
+    content = fullToDelta(candidate, sentContent)
+    // 累计全文的基准永远等于**这一帧选定的全文**（red-protocol P2）：改写后仍追加旧 sent
     // 会让状态变成 "abcxyzwxyzw!"，上游最终全文却是 "xyzw!"。
-    state.sentContent = d.fullContent
-  } else if (typeof d.content === "string") {
-    content = d.content
+    state.sentContent = candidate
+  } else if (piece !== undefined) {
+    content = piece
   }
 
   // 结构化信封帧（review-fixes P2-8）：整帧就是一个 action 信封对象（不是信封文本
@@ -447,13 +444,15 @@ export function parseDelta(obj, state = {}) {
     const think = typeof d.thinking === "string" ? d.thinking : typeof d.Thinking === "string" ? d.Thinking : ""
     if (think && !out.reasoning) {
       out.reasoning = think
-      state.sentReasoning = sentReasoning + think
+      // 追加到**当前** state（不是进入函数时捕获的快照）：同帧另有 reasoningContent 时
+      // 两段思考都要留下，否则 thinking 被后面的覆盖写吞掉（红队 rt-stream D11）。
+      state.sentReasoning = (typeof state.sentReasoning === "string" ? state.sentReasoning : "") + think
     }
   }
 
   if (content) {
     out.content = content
-    if (typeof d.fullContent !== "string") state.sentContent = sentContent + content
+    if (full === undefined) state.sentContent = sentContent + content
   }
 
   // `reasoningContent` 是思考增量；少数实现叫 `reasoning`（字符串）。
@@ -463,10 +462,36 @@ export function parseDelta(obj, state = {}) {
   else if (typeof d.reasoning === "string") reasoning = d.reasoning
   if (reasoning) {
     out.reasoning = reasoning
-    state.sentReasoning = sentReasoning + reasoning
+    state.sentReasoning = (typeof state.sentReasoning === "string" ? state.sentReasoning : "") + reasoning
   }
 
   return out
+}
+
+/**
+ * 同帧既有 `fullContent`（累计全文）又有 `content` 时，挑出「更全的那一份」。
+ *
+ * 上游三种形态都真实存在（红队 rt-stream D6 实测）：
+ *   · `fullContent` 是累计、`content` 是增量（最常见）；
+ *   · `content` 比 `fullContent` 新（fullContent 滞后一帧）；
+ *   · 两者都是累计但长度不同。
+ * 判据：能接在 `sent` 后面的才算「累计形态」，否则当增量拼接；都是累计时取更长的。
+ */
+function pickFuller(full, piece, sent) {
+  const isCumulative = (t) => typeof t === "string" && t !== "" && t.startsWith(sent)
+  if (!piece) return full
+  const pieceCum = isCumulative(piece)
+  const fullCum = isCumulative(full)
+  if (pieceCum && fullCum) {
+    // 都是累计：谁包含谁取谁；互不包含（改写）时取更长的，别把尾巴切掉。
+    if (piece.startsWith(full)) return piece
+    if (full.startsWith(piece)) return full
+    return piece.length > full.length ? piece : full
+  }
+  if (pieceCum) return piece
+  // piece 不是累计（是增量）：full 若带来新内容就用 full，否则把增量接上去
+  if (fullCum) return full.length > sent.length ? full : sent + piece
+  return sent + piece
 }
 
 // ---- OpenAI 形状 -------------------------------------------------------------
@@ -489,7 +514,7 @@ function estimateTokens(text) {
  * @param {any} upstreamBody 上游响应（`Response` / `ReadableStream` / 字符串都收）
  * @param {{ model?: string, includeUsage?: boolean, onAction?: (name: string) => void }} options
  */
-export function translateSse(upstreamBody, { model, includeUsage = false, onAction } = {}) {
+export function translateSse(upstreamBody, { model, includeUsage = false, onAction, idleMs = 0 } = {}) {
   const modelName = String(model ?? "").trim() || DEFAULT_MODEL
   const id = `chatcmpl-${randomUUID()}`
   const created = Math.floor(Date.now() / 1000)
@@ -528,6 +553,16 @@ export function translateSse(upstreamBody, { model, includeUsage = false, onActi
           closed = true // 客户端已经走了
         }
       }
+      // 应用级空闲看门狗：上游发过一帧就断气时，客户端不该无限等（红队 rt-stream D8）。
+      // 命中时取消上游 reader，让悬挂的 read() 立刻返回，再由下面的收尾逻辑补 finish/[DONE]。
+      const watchdog = createIdleWatchdog(idleMs, () => {
+        control.timedOut = true
+        try {
+          control.cancelUpstream?.()
+        } catch {
+          /* 已释放 */
+        }
+      })
 
       try {
         // 意图头先透出：反问（ask/review）在正文开始前就该让调用方知道
@@ -535,6 +570,7 @@ export function translateSse(upstreamBody, { model, includeUsage = false, onActi
 
         // 第一帧带 role，客户端靠它初始化 message
         push(frame({ role: "assistant", content: "" }))
+        watchdog.arm()
 
         // 边流边发，但绝不把信封推出去：
         //   ① 出现过 `{"action":` → 从开口起一律不发（收尾统一解包）；
@@ -605,7 +641,13 @@ export function translateSse(upstreamBody, { model, includeUsage = false, onActi
           }
           let safeLen
           if (FENCE_START.test(acc)) {
-            safeLen = 0 // 可能是围栏包的信封：全部按住，等流结束再判定
+            // 围栏开头：**只有**「围栏后面马上就是 JSON 对象」才整体按住（那可能是信封）。
+            // 普通代码块（```js / ```python …）必须正常流式 —— 旧版一律按住，
+            // 长代码答案全程零输出，客户端看起来就是卡死（红队 rt-stream D7）。
+            const body = acc.replace(/^\s*```[^\n]*\n?/, "")
+            const possibleEnvelope = body === "" || /^\s*\{/.test(body)
+            // 兜底：真是「```json {…}」代码块又长到不像信封，就别再压着了
+            safeLen = possibleEnvelope && acc.length <= 2000 ? 0 : acc.length
           } else {
             const m = MARK.exec(acc)
             const open = unclosedJsonStart(acc)
@@ -624,9 +666,31 @@ export function translateSse(upstreamBody, { model, includeUsage = false, onActi
             const delta = parseDelta(obj, state)
             if (delta.reasoning) push(frame({ reasoning_content: delta.reasoning }))
             if (delta.content) flushPrefix()
+            if (delta.reasoning || delta.content) watchdog.arm()
           },
           control,
         )
+        watchdog.cancel()
+        // 空闲超时：上游发过正文后就不吭声了。已发出去的不能撤回，补一个正常收尾，
+        // 客户端拿到的是「部分答案 + finish_reason」而不是永久挂起（红队 rt-stream D8）。
+        if (control.timedOut) {
+          if (!String(state.sentContent ?? "").trim()) {
+            throw upstreamFailure({
+              status: 504,
+              type: "upstream_timeout",
+              message: `TokenHub 上游 ${idleMs}ms 没有吐出任何正文帧（空闲超时）。`,
+            })
+          }
+          push(frame({}, "stop"))
+          push(DONE_FRAME)
+          closed = true
+          try {
+            controller.close()
+          } catch {
+            /* 已关闭 */
+          }
+          return
+        }
         // 客户端已经走了：不要再补帧，也别把上游读下去
         if (control.cancelled || done.cancelled) {
           closed = true

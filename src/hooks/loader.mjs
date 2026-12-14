@@ -159,6 +159,16 @@ function headDeadlineMs() {
 }
 
 /**
+ * 应用级空闲超时（`TOKENHUB_IDLE_MS`，旧名 `ORCATERM_IDLE_MS`）：上游发过帧之后
+ * 「断气」多久补一个正常收尾，默认 120000ms，`0` 关闭。
+ * 不取 60s：深度思考模型在长思考阶段可能几十秒没有正文帧。
+ */
+function idleMs() {
+  const n = envNumber("TOKENHUB_IDLE_MS") ?? envNumber("ORCATERM_IDLE_MS")
+  return n === undefined ? 120_000 : n
+}
+
+/**
  * 给「等响应头」套一个独立时钟。返回 { res } 或抛带 `code:"upstream_head_timeout"` 的错。
  * 计时器 unref：任何路径都不会让 node --test 进程因为挂着计时器而不退出。
  */
@@ -189,8 +199,7 @@ function awaitResponseHead(promise, ms) {
  * 16s 取值：宿主 17s 减 1s 收尾余量；正常路径 3–7s 完全够。`0` 关闭（测试用）。
  * 命中时同样**绝不重发 POST**（请求可能已计费），只回明确错误。
  */
-function firstFrameDeadlineMs() {
-  const n = envNumber("TOKENHUB_FIRST_FRAME_DEADLINE_MS") ?? envNumber("ORCATERM_FIRST_FRAME_DEADLINE_MS")
+function firstFrameDeadlineMs() {  const n = envNumber("TOKENHUB_FIRST_FRAME_DEADLINE_MS") ?? envNumber("ORCATERM_FIRST_FRAME_DEADLINE_MS")
   if (n !== undefined) return n
   // 未显式设置时，至少不比「响应头 deadline」短：头预算被调大过就跟着大。
   const head = headDeadlineMs()
@@ -290,6 +299,7 @@ export function credentialOf(auth) {
   if (kind === "oauth") {
     const token = access || String(meta.accessToken ?? "").trim()
     if (!token) return null
+    const identity = String(meta.openid ?? auth.uid ?? auth.accountId ?? "")
     return {
       kind,
       token,
@@ -297,8 +307,11 @@ export function credentialOf(auth) {
       skey: "",
       p_uin: "",
       p_skey: "",
-      identity: String(meta.openid ?? auth.uid ?? auth.accountId ?? ""),
-      key: bucketKey("oauth", token),
+      identity,
+      // 车道键必须用**账号身份**，不能用会轮换的 token：续期后 access 变了，键一变换，
+      // 刚被 429 罚过的车道立刻拿回满桶（10 令牌 × 4 道），60s 冷却也被忘掉
+      // （红队 rt-auth P1-1 实测）。没有身份信息时才退回 token 哈希。
+      key: bucketKey("oauth", identity || token),
     }
   }
   if (kind === "cookie") {
@@ -320,7 +333,8 @@ export function credentialOf(auth) {
       p_uin: pair.p_uin ?? "",
       p_skey: pair.p_skey ?? "",
       identity: String(meta.openid ?? auth.uid ?? pair.uin ?? ""),
-      key: bucketKey("cookie", `${pair.uin}:${pair.skey}`),
+      // 同理：cookie 链路的身份是 uin（skey 会轮换），别把 skey 拌进车道键。
+      key: bucketKey("cookie", pair.uin || `${pair.uin}:${pair.skey}`),
     }
   }
   return null
@@ -472,7 +486,12 @@ function sessionFor(sessions, key, sessionId, agent) {
   const mapKey = `${key}:${String(sessionId ?? "").trim() || "default"}:${agent || DEFAULT_AGENT}`
   let session = sessions.get(mapKey)
   if (!session) {
-    if (sessions.size >= SESSION_CAP) sessions.clear()
+    // 表满时淘汰**最旧的一条**（Map 保序）：旧版 clear() 会让所有进行中的对话同时换新
+    // conversationId，上游上下文被静默重置（红队 rt-auth P2-8）。
+    if (sessions.size >= SESSION_CAP) {
+      const oldest = sessions.keys().next()
+      if (!oldest.done) sessions.delete(oldest.value)
+    }
     session = { conversationId: newConversationId(agent) }
     sessions.set(mapKey, session)
   }
@@ -566,7 +585,7 @@ function completionToSse(payload, { model, includeUsage } = {}) {
         object: "chat.completion.chunk",
         created: payload?.created ?? Math.floor(Date.now() / 1000),
         model: model || payload?.model || "TokenHub",
-        choices: [{ index: 0, delta, ...(finish ? { finish_reason: finish } : {}) }],
+        choices: [{ index: 0, delta, finish_reason: finish ?? null, logprobs: null }],
       })}\n\n`,
     )
   }
@@ -629,7 +648,9 @@ export function failureResponse(text, hint = {}) {
 
   // 终局认证码与旧特征串共用一个判定：HTTP200 信封在这里就能命中，不靠 classifyUpstream 的兜底。
   // 429 优先：限流体里的 invalid/expired 是窗口票据文案，不是账号登录失效，绝不标 expired。
-  const limited = safeCall(() => isRateLimit(payload), false) === true
+  // HTTP 状态码 429 是**权威信号**：正文里出现 TOKEN_EXPIRED 之类字样也不能翻成 401
+  // （那会把还能用的号标成「要重登」，正是分流表反复强调要避免的方向 —— 红队 rt-stream D12）。
+  const limited = Number(httpStatus) === 429 || safeCall(() => isRateLimit(payload), false) === true
   const authFailed = !limited && (
     safeCall(() => isAuthCode(payload), false) === true ||
     safeCall(() => isAuthFailure(payload), false) === true
@@ -719,6 +740,31 @@ export function headKind(text) {
 const SSE_FIELD_PREFIX = /^(?:d|da|dat|e|ev|eve|i|id|r|re|ret|retr|retry)$/i
 
 /**
+ * 首帧定性：把「第一帧就是一个错误」的响应在**构造 Response 之前**认出来。
+ *
+ * 只认 429 / 401 两种（其余交给流内分类）：把 502 也在这里拦掉会误伤正常流里的
+ * 心跳帧（`{"code":0}` 之类 classifyUpstream 归不出语义）。
+ * 返回 `{ status, text, message }` 或 null。
+ */
+function earlyFailureOf(head) {
+  const text = String(head ?? "").trim()
+  if (!text) return null
+  // 只取第一帧（到空行为止）：后续正文里出现「额度」之类的字样不该被当错误
+  const firstFrame = text.split(/\r?\n\r?\n/)[0] ?? text
+  const unwrapped = firstFrame.replace(/^(?:data\s*:\s*)+/i, "").trim()
+  if (!unwrapped) return null
+  const isJson = /^\{/.test(unwrapped)
+  const isErrorFrame =
+    /^\[ERROR\]/i.test(unwrapped) ||
+    (isJson && !/"(?:content|choices|fullContent|reasoningContent|delta)"/.test(unwrapped))
+  if (!isErrorFrame) return null
+  const payload = isJson ? (safeCall(() => JSON.parse(unwrapped), null) ?? unwrapped) : unwrapped
+  const cls = safeCall(() => classifyUpstream(payload), null)
+  if (!cls || (cls.status !== 429 && cls.status !== 401)) return null
+  return { status: cls.status, text: unwrapped, message: cls.message }
+}
+
+/**
  * 从首帧里读上游的 action 标记（客户端靠它区分「最终答案」和「反问」）。
  *
  * 实测（2026-12-06）上游的四种 action：
@@ -767,6 +813,9 @@ async function peekBody(res, control = {}) {
   let ended = false
   /** 最多嗅探多少字节就强制分类（防恶意/异常上游一直吐单字节前缀） */
   const MAX_PEEK_BYTES = 256
+  /** SSE 必须读到**第一帧完整**（空行结尾）：意图头 / 首帧错误只能从整帧里判定 */
+  const MAX_FRAME_PEEK_BYTES = 4096
+  const frameComplete = (t) => /\r?\n\r?\n/.test(t) || /\r\r/.test(t)
   let peekedBytes = 0
   for (;;) {
     let step
@@ -787,7 +836,14 @@ async function peekBody(res, control = {}) {
       peekedBytes += bytes.byteLength
     }
     const visible = hasVisible(head)
-    if (visible && headKind(head) !== "undecided") break
+    const kind = visible ? headKind(head) : "empty"
+    // SSE：读到第一帧结束为止（`x-orcaterm-action` 与首帧错误都藏在整帧里，
+    // 只看第一块会让同一个请求的头时有时无 —— 红队 rt-stream D3）。
+    if (kind === "sse" || (kind === "undecided" && visible)) {
+      if (frameComplete(head) || peekedBytes >= MAX_FRAME_PEEK_BYTES) break
+      continue
+    }
+    if (visible && kind !== "undecided") break
     if (visible && peekedBytes >= MAX_PEEK_BYTES) break
     if (!visible && peekedBytes >= MAX_PEEK_BYTES) break
   }
@@ -903,9 +959,13 @@ export function laneKeyOf(credKey, agent) {
 }
 
 /** 罚某一条车道（账号+agent），不是整个账号。 */
-async function penalizeLane(state, cred, agent) {
+async function penalizeLane(state, cred, agent, retryAfterSec) {
   if (!state?.pacer || !cred?.key) return
-  safeCall(() => state.pacer.penalize(laneKeyOf(cred.key, agent)))
+  // 上游给了权威 Retry-After 就用它（上限 5 分钟，防止异常值把车道锁死）；
+  // 拿不到才用本地默认 60s（红队 rt-auth P2-9：上游说 7s，插件自己罚 60s）。
+  const sec = Number(retryAfterSec)
+  const ms = Number.isFinite(sec) && sec > 0 ? Math.min(sec, 300) * 1000 : undefined
+  safeCall(() => state.pacer.penalize(laneKeyOf(cred.key, agent), ms))
 }
 
 /** @deprecated 保留给旧调用点：等价于「罚默认车道」。新代码一律用 penalizeLane。 */
@@ -1045,16 +1105,19 @@ async function rotateOverAgents(body, cred, prepared, state) {
   // 健康道明明可用也跟着等。pinned / 关轮转时 order 就是 base，行为不变。
   const order = canRotate ? rankLanes(state, cred, base) : base
 
-  // 四条道**全部在冷却**：立刻回 429 + Retry-After（最近一条道的剩余冷却），不干等。
-  // 旧版这里只调整顺序、仍然挑一条冷却道进 sendOnce → pacer.wait() 睡满 60 秒，
-  // 与「全冷却不再等我」的承诺不符（review-fixes P1-1 实测：第二次请求 3 秒未返回）。
-  if (canRotate && order.length > 0 && order.every((agent) => isCooling(state, cred, agent))) {
-    debugLog(`rotate all-cooling: order=${order.join(",")} retryAfter=${earliestCooldownSec(state, cred, order)}`)
+  // 全部道**都在冷却**：立刻回 429 + Retry-After（最近一条道的剩余冷却），不干等。
+  // pinned / 关轮转时只看「这一条道」—— 但同样不能睡满 60 秒：宿主 17s 就放弃，
+  // 用户看到的是超时而不是 429（红队 rt-auth P1-2 实测 pinned 冷却道 60001ms）。
+  const checkLanes = canRotate ? order : order.slice(0, 1)
+  if (checkLanes.length > 0 && checkLanes.every((agent) => isCooling(state, cred, agent))) {
+    debugLog(`rotate all-cooling: order=${checkLanes.join(",")} retryAfter=${earliestCooldownSec(state, cred, checkLanes)}`)
     return terminalRateLimited(state, cred, {
-      tried: order,
-      lastAgent: order[0],
-      retryAfterSec: earliestCooldownSec(state, cred, order),
-      message: "TokenHub: 四条道都在限流冷却中，请按 Retry-After 后再试。",
+      tried: checkLanes,
+      lastAgent: checkLanes[0],
+      retryAfterSec: earliestCooldownSec(state, cred, checkLanes),
+      message: canRotate
+        ? "TokenHub: 四条道都在限流冷却中，请按 Retry-After 后再试。"
+        : "TokenHub: 这条车道正在限流冷却中，请按 Retry-After 后再试。",
       penalize: false, // 只是「还在冷却」，不是刚被限流，不能二次惩罚
     })
   }
@@ -1183,10 +1246,15 @@ async function sendOnce(body, cred, prepared, state, agent) {
   }
 
   // 节流：车道 = 账号 + agent（见 laneKeyOf）。minIntervalMs=0 时整段跳过（测试/压测用）
+  // ⚠ wait 必须可取消：冷却中的道会让请求睡很久，客户端 abort 后还占着车道就是白占一分钟
+  //   （红队 rt-auth P1-3 实测 abort 后仍 60002ms 才返回）。
   if (state.minIntervalMs > 0) {
     try {
-      await state.pacer.wait(lane)
-    } catch {
+      await state.pacer.wait(lane, { signal: state.signal ?? body.signal })
+    } catch (err) {
+      if (err?.name === "AbortError" || (state.signal ?? body.signal)?.aborted) {
+        return errorResponse(499, "客户端已取消这次请求。", { code: "client_closed" })
+      }
       /* pacer 自己出错不该拦请求 */
     }
   }
@@ -1235,7 +1303,7 @@ async function sendOnce(body, cred, prepared, state, agent) {
       if (signal?.aborted || err?.name === "AbortError") {
         return errorResponse(499, "客户端已取消这次请求。", { code: "client_closed" })
       }
-      debugLog(`fetch threw attempt=${attempt} name=${err?.name} code=${err?.code ?? ""} msg=${String(err?.message ?? err).slice(0, 300)}`)
+      debugLog(`fetch threw attempt=${attempt} name=${err?.name} code=${err?.code ?? ""} msg=${redactDebug(String(err?.message ?? err)).slice(0, 300)}`)
       // 响应头 deadline 命中：上游连头都没回，明确 504 语义（宿主按 timeout 处理，不是静默拒绝）。
       // 绝不重发 POST（请求可能已到上游，重发=双倍计费），与 net.mjs SAFE_RETRY 同律。
       if (err?.code === "upstream_head_timeout") {
@@ -1260,7 +1328,7 @@ async function sendOnce(body, cred, prepared, state, agent) {
     debugUpstreamResponse(res, text, "non2xx")
     // 状态行上的 429（少数网关会正常用状态码）：先换道，换无可换再透 429
     if (Number(res.status) === 429) {
-      await penalizeLane(state, cred, agent)
+      await penalizeLane(state, cred, agent, retryAfterSecOf(res, text))
       return {
         [ROTATE]: true,
         text,
@@ -1336,7 +1404,7 @@ async function sendOnce(body, cred, prepared, state, agent) {
     // ⚠ isRateLimit 吃的是**上游原始 payload/文本**（它内部自己 normalize），
     //   不要先 classifyUpstream 再判 —— 归一后的错误对象里没有 code/httpStatus 字段。
     if (safeCall(() => isRateLimit(payload ?? text), false)) {
-      await penalizeLane(state, cred, agent)
+      await penalizeLane(state, cred, agent, retryAfterSecOf(res, text))
       return {
         [ROTATE]: true,
         text,
@@ -1362,26 +1430,26 @@ async function sendOnce(body, cred, prepared, state, agent) {
     return failureResponse(text, { httpStatus: Number(res.status) || 0, onRateLimit, retryAfterSec: retryAfterSecOf(res, text) })
   }
 
-  // 意图头：上游可能用响应头 `x-orcaterm-action` 直接告知（ask=反问 / review / done），
-  // 拿不到再退到「首帧里有没有 action 字段」。这个值要出现在给客户端的响应头上，
-  // 所以必须在开始消费流**之前**定下来 —— 流式响应一旦开写就没法补头了。
-  // SSE 首帧就带限流信封（少数网关把 JSON 错误当 SSE 发）：同样换道。
-  // 只在「首包很短且没有任何正文键」时判定，避免把正常正文里的字样误判成限流。
-  if (kind === "sse" && peeked.head.length <= 2048) {
-    const headTrim = peeked.head.trim()
-    // 先解开 data: 前缀再判（红队 P1）：`{"code":429,"message":"busy"}` 旧版只打一次上游、直接 502。
-    const unwrapped = headTrim.replace(/^(?:data\s*:\s*)+/i, "").trim()
-    const looksErrEnvelope = /^\{/.test(unwrapped) && !/"(?:content|choices|fullContent|reasoningContent)"/.test(unwrapped)
-    if (looksErrEnvelope && safeCall(() => isRateLimit(unwrapped), false)) {
-      await penalizeLane(state, cred, agent)
-      return {
-        [ROTATE]: true,
-        text: unwrapped,
-        httpStatus: 429,
-        retryAfterSec: retryAfterSecOf(res, unwrapped),
-        message: "TokenHub: 上游限流（rate limit），请按 Retry-After 后再试。",
-      }
+  // 首帧就能定性的错误必须在**返回 Response 之前**归一（红队 rt-stream D2）。
+  // 流式响应一旦开写，错误只能以「断流」出现：magpie 看不到 429 就不会换道、
+  // 看不到 401 就不会提示重登 —— 同一份上游响应在流式/非流式下分流不一致。
+  const early = peeked.head.length <= 4096 ? earlyFailureOf(peeked.head) : null
+  if (early?.status === 429) {
+    await penalizeLane(state, cred, agent, retryAfterSecOf(res, early.text))
+    return {
+      [ROTATE]: true,
+      text: early.text,
+      httpStatus: 429,
+      retryAfterSec: retryAfterSecOf(res, early.text),
+      message: "TokenHub: 上游限流（rate limit），请按 Retry-After 后再试。",
     }
+  }
+  if (early?.status === 401) {
+    return errorResponse(401, early.message, {
+      type: "authentication_error",
+      code: "sign_in_expired",
+      signIn: "expired",
+    })
   }
 
   const headerAction = String(res.headers?.get?.("x-orcaterm-action") ?? "").trim().toLowerCase()
@@ -1400,6 +1468,7 @@ async function sendOnce(body, cred, prepared, state, agent) {
       sse = translateSse(upstreamResponse, {
         model: prepared.model,
         includeUsage: prepared.includeUsage,
+        idleMs: idleMs(),
       })
     } catch (err) {
       return errorResponse(502, redactUrl(`翻译上游 SSE 失败：${err?.message ?? err}`), { code: "wire_error" })
@@ -1429,7 +1498,7 @@ async function sendOnce(body, cred, prepared, state, agent) {
       const status429 = status === 429
       // 非流式聚合阶段的 429：此刻**还没往客户端写任何字节**，所以仍然可以换道
       if (status429) {
-        await penalizeLane(state, cred, agent)
+        await penalizeLane(state, cred, agent, retryAfterSecOf(res, text))
         return {
           [ROTATE]: true,
           text: String(err?.message ?? err),
@@ -1525,7 +1594,7 @@ export function loaderHook(input = {}, options = {}) {
           return errorResponse(499, "客户端已取消这次请求。", { code: "client_closed" })
         }
         const msg = String(err?.message ?? err ?? "未知错误")
-        debugLog(`chatFetch threw name=${err?.name} msg=${msg.slice(0, 300)}`)
+        debugLog(`chatFetch threw name=${err?.name} msg=${redactDebug(msg).slice(0, 300)}`)
         const signIn = err?.signIn === "expired" ? "expired" : undefined
         return errorResponse(502, `TokenHub 请求失败：${msg.slice(0, 300)}`, {
           code: /socket hang up|ECONNRESET|other side closed/i.test(msg) ? "upstream_reset" : "upstream_error",

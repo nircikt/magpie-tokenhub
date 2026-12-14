@@ -45,8 +45,19 @@ const TERMINAL_AUTH_RE = /(?:^|[^A-Za-z0-9_])(SESSION_EXPIRED|INVALID_REFRESH_TO
 export function isAuthCode(payload) {
   const f = normalize(payload)
   if (Number(f.httpStatus) === 429 || Number(f.code) === 429) return false
-  if (RATE_TOKENS.test(f.combined)) return false
+  // 显式鉴权**码**优先于额度/限流**文案**：`{"error":{"code":"UNAUTHORIZED","message":"额度不足"}}`
+  // 是掉登录，不是限流。旧版先看 RATE_TOKENS 就 return false，结果账号永远不会被标
+  // sign_in_expired，只会被反复罚车道（红队 rt-stream D5）。
+  const codeText = String(f.codeText ?? "")
   if (Number(f.code) === AUTH_CODE) return true
+  if (codeText && AUTH_TOKENS.test(codeText)) return true
+  TERMINAL_AUTH_RE.lastIndex = 0
+  let mc
+  while (codeText && (mc = TERMINAL_AUTH_RE.exec(codeText))) {
+    if (TERMINAL_AUTH_CODES.has(mc[1].toUpperCase())) return true
+  }
+  // 只有「文案」层面的鉴权字样才让限流文案否决（429 票据里的 invalid/expired 不是掉登录）
+  if (RATE_TOKENS.test(f.combined)) return false
   if (AUTH_TOKENS.test(f.combined)) return true
   TERMINAL_AUTH_RE.lastIndex = 0
   let m
@@ -197,9 +208,11 @@ export function isRateLimit(payload) {
 
 /** 登录态失效：旧特征串 / code 10050000 / 四个终局认证码（统一走 isAuthCode）。 */
 export function isAuthFailure(payload) {
-  // 限流优先：429 错误体里的 invalid / expired 是限流窗口/票据文案，
-  // 不是账号登录失效。必须先保住 429，再判鉴权码（避免宿主误标 sign-in expired）。
-  if (isRateLimit(payload)) return false
+  // 优先级全部收在 isAuthCode 里：显式鉴权**码**（UNAUTHORIZED / SESSION_EXPIRED /
+  // 10050000）压过额度文案；只有「文案层面」的鉴权字样才会被限流文案否决。
+  // 旧实现这里先 `if (isRateLimit(payload)) return false`，于是
+  // `{"code":"UNAUTHORIZED","message":"额度不足"}` 被归成 429，账号永远标不上
+  // sign_in_expired（红队 rt-stream D5）。
   return isAuthCode(payload)
 }
 

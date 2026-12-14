@@ -8,7 +8,6 @@
 //   ④ auth.loader     src/hooks/loader.mjs    请求翻译 + SSE 翻译 + 错误分流 + 按 agent 节流换道
 //   ⑤ auth.usage      src/hooks/usage.mjs     hunyuan_ai 额度（1000 次/月池，10 次/分/agent）
 //   ⑥ provider.models src/hooks/models.mjs    静态注册表（上游没有模型接口）
-//   ⑦ tool            src/tools.mjs           四个只读诊断工具（models/agents/status/quota）
 //
 // ═══ 三条铁律 ═══════════════════════════════════════════════════════
 //   1. config.models 必须有内容 —— 未登录也要有，否则显示 "0 models"
@@ -29,7 +28,6 @@
 import { configHook } from "./src/hooks/config.mjs"
 import { authHooks } from "./src/auth.mjs"
 import { modelsHook } from "./src/hooks/models.mjs"
-import { toolsHook } from "./src/tools.mjs"
 import {
   PROVIDER,
   PROVIDER_NAME,
@@ -55,7 +53,6 @@ export const TokenHubPlugin = async (input, options) => ({
     id: PROVIDER,
     models: modelsHook(),
   },
-  tool: toolsHook(input, options),
 })
 
 // 供测试引用（纯常量与纯函数；这里不放第二个可导出的插件工厂）

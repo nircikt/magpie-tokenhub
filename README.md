@@ -1,6 +1,6 @@
 # 腾讯云 TokenHub · magpie / OpenCode 供应商插件
 
-> `1.0.2` · provider id 固定为 **`tokenhub`** · 展示名 **TokenHub**
+> `1.0.3` · provider id 固定为 **`tokenhub`** · 展示名 **TokenHub**
 >
 > 本文档只描述**当前代码**的行为。版本变更历史见 [`CHANGELOG.md`](./CHANGELOG.md)，
 > 各家反代仓库的方案取舍见 [`INTEGRATION.md`](./INTEGRATION.md)。
@@ -65,8 +65,8 @@ OpenAI 兼容端点，让 magpie / OpenCode 把 9 个免费模型当成一个普
    要临时放开就设 `TOKENHUB_MAX_CONCURRENCY=2..4`（夹到 4，非法值回退 1；旧名
    `ORCATERM_MAX_CONCURRENCY` 照旧生效）。门禁只校验静态声明，细节见 5.5。
 6. **环境变量新名优先、旧名回退**：`TOKENHUB_*` 优先，`ORCATERM_*` 照旧生效（老配置不用改）。
-7. **同包四个只读 tool**：`tokenhub_models` / `tokenhub_agents` / `tokenhub_status` /
-   `tokenhub_quota`，55 秒内返回、绝不抛异常、不输出任何凭据值。
+7. **不提供 MCP 工具**：插件只做 provider（config / auth / provider 三个钩子），
+   不往 magpie 里注册任何 `tool`。诊断信息看日志与错误文案，别指望模型去调工具。
 
 ---
 
@@ -94,7 +94,7 @@ magpie provider on tokenhub
 - **`plugin off/on`、重装、以及任何一次 magpie 重启，都可能把 provider 置成 `off`**，
   之后请求全部 404。每次操作完都要 `magpie provider on tokenhub` 复核。
 - 升级用固定 SHA 更稳：`magpie plugin add github:nircikt/magpie-tokenhub#<sha>`；
-  装完核对 `magpie plugin list` 显示 1.0.2（只对 pin 不对版本号时容易装到旧内容）。
+  装完核对 `magpie plugin list` 显示 1.0.3（只对 pin 不对版本号时容易装到旧内容）。
 - 重装不会丢登录态：凭据按 provider id（`tokenhub`）存。
 
 ---
@@ -373,6 +373,7 @@ Content-Type: application/json
 | `TOKENHUB_MIN_INTERVAL_MS` / `ORCATERM_MIN_INTERVAL_MS` | 覆盖单条车道的最小间隔（默认 6000ms = 10 次/分；调小等于主动撞 429） |
 | `TOKENHUB_HEAD_DEADLINE_MS` / `ORCATERM_HEAD_DEADLINE_MS`（另认 `TOKENHUB_HEAD_TIMEOUT_MS`） | 等上游**响应头**的独立 deadline，默认 12000ms（不依赖 AbortSignal：宿主经代理时偶发「连上但不给头且吞 signal」）。设 `0` 关闭；超时回 504 `upstream_timeout`，**绝不因超时重发 POST**（请求可能已计费） |
 | `TOKENHUB_FIRST_FRAME_DEADLINE_MS` / `ORCATERM_FIRST_FRAME_DEADLINE_MS` | 等上游**第一帧正文**的总预算（建连 + 等头 + 首帧共用一条时钟），默认 `max(响应头 deadline, 16000)`ms。真机 TTFB 3–5s、首帧再多 1–2s，而宿主 `provider test` 的耐心是 17s —— 只有响应头 deadline 时「头到了正文不来」仍会拖过宿主上限报 `no answer`。超时回 504 `upstream_timeout` 并取消上游 reader；设 `0` 关闭 |
+| `TOKENHUB_IDLE_MS` / `ORCATERM_IDLE_MS` | 流式**空闲超时**：上游发过帧之后断气多久补一个正常收尾（`finish_reason` + `[DONE]`），默认 120000ms；`0` 关闭。不取 60s 是因为深度思考模型可能几十秒没有正文帧 |
 | `TOKENHUB_TOOLS_BRIDGE` / `ORCATERM_TOOLS_BRIDGE` | 工具桥档位：`off` / `safe`（默认）/ `all` |
 | `TOKENHUB_DEBUG_FILE` / `ORCATERM_DEBUG_FILE` | 把每次上游请求的 URL / 头名 / 重试次数追加写进该文件（排查宿主内连接被重置） |
 | `TOKENHUB_CONTEXT_TOKENS` / `ORCATERM_CONTEXT_TOKENS` | 统一覆盖所有模型的**声明**上下文（token）。不设则用每模型实测值（deepseek 128k / GLM 200k / Kimi·混元 256k） |
@@ -394,17 +395,17 @@ Content-Type: application/json
 
 ---
 
-## 8. tool（四个只读诊断工具）
+## 8. 没有 MCP 工具
 
-| 工具 | 返回 | 用途 |
-|---|---|---|
-| `tokenhub_models` | `{ok, models:[{id,name,thinking,context,vision}], count}` | 列出 9 个模型；`id` 是发往上游的 wire id |
-| `tokenhub_agents` | `{ok, agents, defaultAgent, rotationEnabled, urls}` | 四条产品线、默认 agent、换道开关；`urls` 已抹掉查询串（`csrfCode` 是凭据派生物，不会输出） |
-| `tokenhub_status` | `{ok, provider, env, minIntervalMs, maxConcurrency}` | 生效配置；环境变量只报告「是否设置 + 字符长度」，**不输出值** |
-| `tokenhub_quota` | `{ok, feature:"hunyuan_ai", windows:[{name:"AI 问答", display:"免费", aside:true}]}`；未登录 `{ok:false, reason:"not_signed_in"}` | 额度窗格沿用量钩子的静态形态（1000 次/月是产品事实，插件不查实时用量、不编数字） |
+插件**只**注册 `config` / `auth` / `provider` 三个钩子，不注册 `tool`（1.0.3 起精简掉）。
+理由：四个诊断工具的价值全在「排障时看一眼」，而同样的信息错误文案与
+`TOKENHUB_DEBUG_FILE` 已经给了；留着它们等于让模型去调一个只读面板，收益为零、
+维护面（schema、异常兜底、凭据脱敏）却不小。
 
-约束：宿主限时 55 秒内返回；最外层 try/catch 兜底，**绝不把异常抛给宿主**；
-不读、不回显任何凭据值。
+需要看状态就：
+- 模型列表 → `magpie plugin list`（显示 `tokenhub (TokenHub, 9 models)`）
+- 生效配置 → 环境变量本身 + 本文第 5 节的表
+- 额度 → 宿主里的 usage 窗格（`hunyuan_ai`，1000 次/月池）
 
 ---
 
@@ -513,13 +514,14 @@ curl.exe -s -D - -o NUL -X POST http://127.0.0.1:<magpie 端口>/v1/chat/complet
 已在谱系内修过两轮：chat POST **只发一次**（重发等于双倍计费；只有建连阶段就失败、
 可证明没发出去时才换链路），以及进程级 transport reset guard（只吞 `ECONNRESET` /
 `socket hang up` 这类未捕获传输错误，其它异常照旧抛）。如果仍然看到
-`the plugin host quit: exit status 1`，先确认装的是 1.0.2，
+`the plugin host quit: exit status 1`，先确认装的是 1.0.3，
 再把 `TOKENHUB_DEBUG_FILE` 指到一个可写路径重放。
 
 ### 12.3 错误文案里出现 `?csrfCode=…`
 
-不该出现。`csrfCode` 是 skey 派生的凭据，所有错误与日志都走 `redactUrl` 去查询串；
-`tokenhub_agents` 返回的 URL 也抹掉了查询串。若某处仍泄漏，按 bug 处理，别把整段贴进工单。
+不该出现。`csrfCode` 是 skey 派生的凭据：错误文案走 `redactUrl` 去查询串，
+调试日志（`TOKENHUB_DEBUG_FILE`）的异常信息也走 `redactDebug`。若某处仍泄漏，
+按 bug 处理，别把整段贴进工单。
 
 ### 12.4 `provider on tokenhub` 报 `no provider "tokenhub"`
 
@@ -569,14 +571,13 @@ node scripts/probe.mjs         # 需要真凭据的上游探针（会出网）
 
 | 文件 | 职责 |
 |---|---|
-| `index.mjs` | 只做装配：config / auth / provider / tool 四个钩子 |
+| `index.mjs` | 只做装配：config / auth / provider 三个钩子（**不注册 tool**） |
 | `src/context.mjs` | 端点常量、agent 表、模型表、别名归一、图标 |
 | `src/body.mjs` | OpenAI body → 上游 body（`emphasisPrompt`、transcript、裁剪、图片） |
 | `src/wire.mjs` | 上游 SSE → OpenAI chunk（三套正文来源、动作信封、usage 估算） |
 | `src/errors.mjs` | 错误归一（HTTP 200 信封在这里被拆开） |
 | `src/pacing.mjs` | 按车道（账号+agent）节流 |
 | `src/net.mjs` | `node:https` 直连层、传输偏好落盘、transport reset guard |
-| `src/tools.mjs` | 四个只读 tool |
 | `src/hooks/*` | `config` / `methods` / `refresh` / `loader` / `usage` / `models` |
 | `src/login/*` | 微信 OAuth、cookie 解析、CDP 浏览器驱动 |
 

@@ -52,20 +52,52 @@ export function createPacer({
   const nap =
     typeof sleep === "function" ? sleep : (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
-  /** key → { tokens: 剩余令牌（小数）, at: 上次结算时刻, coolUntil: 冷却到什么时候 } */
+  /**
+   * 可取消的睡眠：客户端 abort 时立刻醒来，别把车道和并发槽白占一分钟
+   * （红队 rt-auth P1-3：pinned 车道冷却中 abort，请求仍睡满 60s）。
+   */
+  const abortError = () => {
+    const err = new Error("aborted")
+    err.name = "AbortError"
+    return err
+  }
+  const napWith = (ms, signal) => {
+    if (signal?.aborted) return Promise.reject(abortError())
+    if (typeof signal?.addEventListener !== "function") return nap(ms)
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        signal.removeEventListener?.("abort", onAbort)
+        resolve()
+      }, ms)
+      const onAbort = () => {
+        clearTimeout(timer)
+        reject(abortError())
+      }
+      signal.addEventListener("abort", onAbort, { once: true })
+    })
+  }
+
+  /**
+   * 滚动窗口长度：上游限流是「**滚动** 1 分钟 10 次」，不是「桶容量 10 + 每秒回填」。
+   * 纯令牌桶在第一个滚动分钟里会放行 20 次（开闸 10 次突发 + 回填 10 次），正好是配额
+   * 的两倍 —— 429 是必然而不是意外（红队 rt-auth P2-5 实测 0–60s 放行 20 次）。
+   */
+  const windowMs = 60_000
+
+  /** key → { tokens, at, coolUntil, sent: 窗口内的放行时刻 } */
   const lanes = new Map()
 
   const laneOf = (key) => {
     const k = String(key ?? "").trim() || DEFAULT_KEY
     let lane = lanes.get(k)
     if (!lane) {
-      lane = { tokens: cap, at: clock(), coolUntil: 0 }
+      lane = { tokens: cap, at: clock(), coolUntil: 0, sent: [] }
       // 长期挂机 + 大量账号会让这个 map 慢慢长；超过上限时只回收「满桶且不在冷却」的桶
       // （不能清空：那等于给所有账号发新预算，正在冷却的号会立刻被再打一次）
       if (lanes.size >= 128) {
         const t = clock()
         for (const [other, l] of lanes) {
-          if (l.coolUntil <= t && l.tokens >= cap) {
+          if (l.coolUntil <= t && l.tokens >= cap && (l.sent?.length ?? 0) === 0) {
             lanes.delete(other)
             break
           }
@@ -86,6 +118,13 @@ export function createPacer({
     return t
   }
 
+  /** 丢掉已经滑出窗口的放行记录 */
+  const prune = (lane, t) => {
+    if (!Array.isArray(lane.sent)) lane.sent = []
+    while (lane.sent.length && lane.sent[0] <= t - windowMs) lane.sent.shift()
+    return lane.sent
+  }
+
   return {
     /**
      * 出网前 await：拿到一个令牌才放行。返回的 Promise 只表示「可以发了」。
@@ -93,28 +132,47 @@ export function createPacer({
      * 扣减是**同步**完成的，所以同一 tick 里并发发起的 N 个请求会依次扣掉 N 个令牌，
      * 桶空之后的那些才需要等。
      */
-    async wait(key) {
+    async wait(key, { signal } = {}) {
       if (gap === 0) return // 闸关掉：直接放行
       const lane = laneOf(key)
+      const pause = (ms) => (signal ? napWith(ms, signal) : nap(ms))
       for (;;) {
+        if (signal?.aborted) throw abortError()
         const t = refill(lane)
+        prune(lane, t)
         if (t < lane.coolUntil) {
-          await nap(lane.coolUntil - t)
+          await pause(lane.coolUntil - t)
+          continue
+        }
+        // 滚动窗口已满：等最早那条记录滑出窗口（不是等一个令牌 —— 那会放行 20 次/分钟）
+        if (lane.sent.length >= cap) {
+          const wait = lane.sent[0] + windowMs - t
+          if (wait > 0) {
+            await pause(wait)
+            continue
+          }
+          prune(lane, clock())
           continue
         }
         if (lane.tokens >= 1) {
           lane.tokens -= 1 // 同步扣，见上
+          lane.sent.push(t)
           return
         }
         // 桶空：等下一个令牌到账（不足一个就按比例等）
-        await nap(Math.ceil((1 - lane.tokens) * gap))
+        await pause(Math.ceil((1 - lane.tokens) * gap))
       }
     },
 
-    /** 429 回来之后调用：本 key 冷却一段时间，并把桶清零（已欠的额度不会累积成突发）。 */
-    penalize(key) {
+    /**
+     * 429 回来之后调用：本 key 冷却一段时间，并把桶清零（已欠的额度不会累积成突发）。
+     * `ms` 可传上游权威的 Retry-After：上游说 7 秒就别自己罚 60 秒
+     * （红队 rt-auth P2-9：7 秒窗口被放大成 60 秒不可用）。
+     */
+    penalize(key, ms) {
       const lane = laneOf(key)
-      const until = clock() + penalty
+      const dur = Number.isFinite(ms) && ms > 0 ? ms : penalty
+      const until = clock() + dur
       if (until > lane.coolUntil) lane.coolUntil = until
       lane.tokens = 0
       lane.at = clock()
@@ -144,7 +202,9 @@ export function createPacer({
       const coolWait = t < lane.coolUntil ? lane.coolUntil - t : 0
       // 桶里不足一个令牌时，补满一个还需要 (1 - tokens) * gap
       const tokenWait = lane.tokens >= 1 ? 0 : Math.ceil((1 - lane.tokens) * gap)
-      return Math.max(0, coolWait, tokenWait)
+      const sent = prune(lane, t)
+      const windowWait = sent.length >= cap ? Math.max(0, sent[0] + windowMs - t) : 0
+      return Math.max(0, coolWait, tokenWait, windowWait)
     },
 
     /** 这条道是否正处在 429 冷却里（诊断 / 轮转跳过用） */

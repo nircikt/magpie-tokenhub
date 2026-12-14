@@ -1,3 +1,62 @@
+## 1.0.3 — 2026-12-14
+
+**精简 + 第二轮红队收口**：按需求去掉 MCP（`tool` 钩子）功能，并把两个红队审查智能体
+（协议/流式、鉴权/多账号）复现出来的 12 个缺陷全部修掉，每条都有回归测试锁住。
+
+### 精简
+
+1. **移除 `tool` 钩子**：`src/tools.mjs` 与 `tests/tools.test.mjs` 删除，`index.mjs` 只注册
+   `config` / `auth` / `provider`。插件不再往 magpie 注册任何 `tokenhub_*` 工具 ——
+   同样的信息错误文案、`magpie plugin list` 与 usage 窗格已经给了，留着只增加维护面。
+   README 第 8 节改写为「没有 MCP 工具」，`magpie plugin list` 里 `tools` 一栏应消失。
+
+### 修复（P0，流式正确性）
+
+2. **`fullContent: ""` 被当成「最新全文」**：收尾/心跳帧带空串时清空累积器 ——
+   非流式静默只剩最后一帧、流式在已发正文后断流报「空回复」。现在空串一律视为「没有这个字段」。
+3. **流式首帧的 429 / 401 被降级成断流**：同一份上游响应，非流式能正确回 429+`Retry-After` /
+   401+`X-Magpie-Sign-In`，流式却一律 200 然后 `controller.error` —— 限流不换道、掉登录不提示。
+   新增 `earlyFailureOf()`：在**构造 Response 之前**把首帧定性为 429/401 并走同一套分流。
+
+### 修复（P1）
+
+4. **`x-orcaterm-action` 依赖 TCP 切块**：`peekBody` 读到第一块就停，意图信封落在第二帧时头就丢了。
+   现在 SSE 必须读到**第一帧完整**（空行结尾，上限 4KB）才分类。
+5. **显式鉴权码被额度文案压掉**：`{"code":"UNAUTHORIZED","message":"额度不足"}` 被归成 429，
+   账号永远标不上 `sign_in_expired`。现在码优先、文案其次；`isAuthFailure` 不再自行否决。
+6. **401/403 + JSON 被抬成 502**：结构化信封认不出特征串时用归类结果覆盖了真实 HTTP 状态。
+   现在 401/403 保留为鉴权失败。
+7. **车道身份用了会轮换的 token**：续期后 `access` 一变，车道键就变 —— 刚被 429 罚过的号立刻
+   拿回满桶（10 令牌 × 4 道），60s 冷却被忘掉。现在车道键用账号身份（`openid`/`uid`/`uin`）。
+8. **pinned / 关轮转时冷却道睡满 60 秒**：宿主 17s 就放弃，用户看到超时而不是 429。
+   现在只看该道是否冷却，命中立刻回 429 + `Retry-After`。
+9. **`pacer.wait` 不可取消**：客户端 abort 后仍占着车道与并发槽一分钟。现在 `wait(key, {signal})`，
+   abort 立刻 499。
+10. **refresh 无单飞**：并发两次刷新用同一个 `refreshToken`，一个成功一个必被判
+    `INVALID_REFRESH_TOKEN` → 账号被标 expired。现在同账号复用同一个 in-flight promise。
+
+### 修复（P2）
+
+11. **令牌桶在第一个滚动分钟放行 20 次**（= 上游配额 2 倍）：改为滑动窗口，任意 60s 内 ≤10 次。
+12. **罚时忽略上游 `Retry-After`**：上游说 7s、插件自己罚 60s。现在 `penalize(key, ms)` 用上游值（上限 5 分钟）。
+13. **会话表满 64 就 `clear()`**：所有进行中的对话同时换 `conversationId`。现在 LRU 淘汰最旧一条。
+14. **调试日志泄漏 `csrfCode`**：`fetch threw` / `chatFetch threw` 两处没过 `redactDebug`。
+15. **同帧 `thinking` + `reasoningContent` 丢思考**：`state.sentReasoning` 被快照覆盖写，改为追加。
+16. **`fullContent` 滞后时丢 `content` 尾巴**：`pickFuller()` 按「谁包含谁 / 谁更长」选，增量能接上。
+17. **围栏开头的普通代码块全程零输出**：只有「围栏后面紧跟 JSON 对象」才按住，普通代码块正常流式。
+18. **应用级空闲看门狗是死代码**：上游中段停发会永久挂住。现在 `TOKENHUB_IDLE_MS`（默认 120s）
+    命中时补 `finish_reason` + `[DONE]` 收尾（已发正文不撤回），一个字都没发过则 504。
+19. **`completionToSse` 首帧缺 `finish_reason: null`**：补齐 OpenAI 规范字段。
+20. **续期失败零退避**：`lastRefreshAt` 写了没人读，宿主连调 5 次就出网 5 次。现在失败后 30s 内复用结论。
+
+### 验证
+
+- `node --test --test-force-exit` → **312 通过 / 0 失败**（新增 `tests/redteam-2.test.mjs` 17 条）。
+- `node scripts/check.mjs` → **98 通过 / 0 警告 / 0 失败**。
+- 真机 `magpie provider test tokenhub` → `✓ chat`（连续两次）。
+
+---
+
 ## 1.0.2 — 2026-12-14
 
 **真机 502 / `no answer in 17s` 根因收口**。1.0.1 之后用户在真机（Bun 宿主 + 代理）上仍偶发
