@@ -275,7 +275,7 @@ if (ok(Boolean(entryFile) && existsSync(entryFile), `入口文件存在：${entr
       ok(typeof hooks.auth?.methods === "function" || Array.isArray(hooks.auth?.methods),
         "auth.methods 存在", "没有登录方式 = 用户没法签入")
 
-      // README 第 3 节承诺「三种登录方式」。这里按 id + label 认，不绑死 id 拼写。
+      // README 承诺扫码、粘贴 Cookie 和导入登录态。这里按 id + label 认，不绑死 id 拼写。
       {
         const list = Array.isArray(hooks.auth?.methods) ? hooks.auth.methods : []
         const text = (m) => `${m?.id ?? ""} ${m?.label ?? ""}`
@@ -288,7 +288,7 @@ if (ok(Boolean(entryFile) && existsSync(entryFile), `入口文件存在：${entr
         ok(list.length >= 3 && missing.length === 0,
           "auth.methods 覆盖三种登录方式（扫码 / 粘 cookie / 从浏览器导入）",
           `现在 ${list.length} 种，缺：${missing.join("、") || "(无)"}`,
-          "README 第 3 节承诺的三种方式必须真的存在")
+          "README 承诺的三种登录能力必须真的存在")
       }
 
       if (typeof hooks.config === "function") {
@@ -487,7 +487,7 @@ if (ctxSrc !== null) {
 
   // 并发运行时侧的夹取边界 —— **只读源码做正则断言**（不 import 后改 env：env 是进程级的，
   // 改了会污染本文件里其它断言）。package.json 的静态声明恒为 1（② 已校验），这里守的是
-  // 「env 放开之后也不会越过 4、非法值一定回退 1」，README 5.5 写的就是这三条。
+  // 「env 放开之后也不会越过 4、非法值一定回退 1」，README 的产品线与限流小节写的就是这三条。
   {
     const src = CTX_CLEAN ?? ""
     const problems = []
@@ -506,7 +506,7 @@ if (ctxSrc !== null) {
     ok(problems.length === 0,
       "context.MAX_CONCURRENCY：默认/非法回退 1、夹取上界 4、主名空白回退旧名",
       problems.join("\n      "),
-      "改 src/context.mjs 的 MAX_CONCURRENCY 时同步改这里（README 5.5 写的也是这三条）")
+      "改 src/context.mjs 的 MAX_CONCURRENCY 时同步改这里（README 的产品线与限流小节写的也是这三条）")
   }
 
   // auth 侧的并发必须读同一处真相（context.MAX_CONCURRENCY），不许自己写死数字
@@ -725,9 +725,9 @@ function renderUpstreamTable() {
 }
 
 function renderModelTable() {
-  const lines = ["| 上游 model | 展示名 | 思考 | 上下文 |", "|---|---|---|---|"]
+  const lines = ["| 上游 model | 展示名 | 倍率 | 思考 | 上下文 |", "|---|---|---|---|---|"]
   for (const s of specs ?? []) {
-    lines.push(`| \`${s.id}\` | ${s.name} | ${s.thinking ? "✓" : "—"} | \`${s.context}\` |`)
+    lines.push(`| \`${s.id}\` | ${s.name} | ${s.rate === undefined ? "未公开" : `${s.rate.toFixed(2)}x`} | ${s.thinking ? "✓" : "—"} | \`${s.context}\` |`)
   }
   return lines.join("\n")
 }
@@ -831,7 +831,7 @@ if (readme !== null) {
     { test: /__Secure-ot_session/.test(readme), name: "README 提到新一代凭据 __Secure-ot_session" },
     { test: /OAuthIssueAccessToken/.test(readme), name: "README 提到换取方式 OAuthIssueAccessToken" },
     { test: /仅\s*OrcaTerm|只有\s*OrcaTerm/.test(readme), name: "README 写明新链路权限面仅 OrcaTerm" },
-    { test: /权限面/.test(readme) && /有效期/.test(readme), name: "README 有两代凭据对比表（有效期 / 权限面两列）" },
+    { test: /权限面/.test(readme) && /有效期/.test(readme), name: "README 有凭据对比表（有效期 / 权限面两列）" },
     { test: /X-OrcaTerm-Action/.test(readme) && /X-OrcaTerm-Bridge/.test(readme) && /X-OrcaTerm-Unsupported-Tools/.test(readme),
       name: "README 的响应头小节覆盖三个 X-OrcaTerm-* 头" },
     { test: /隐私/.test(readme), name: "README 有隐私说明" },
@@ -870,7 +870,7 @@ if (readme !== null) {
       const lost = [...primaries].filter((n) => !readme.includes(`TOKENHUB_${n}`))
       ok(lost.length === 0, `${primaries.size} 个 TOKENHUB_* 环境变量都在 README 里提到`,
         `缺：${lost.map((n) => `TOKENHUB_${n}`).join("、")}`,
-        "在 README「硬限制与节流」里补一句，别让开关只存在于代码里")
+        "在 README「环境变量」里补一句，别让开关只存在于代码里")
     }
     if (legacy.size > 0) {
       const lost = [...legacy].filter((n) => !readme.includes(`ORCATERM_${n}`))

@@ -1,7 +1,7 @@
 // tests/usage.test.mjs —— 额度钩子（纯单元，不联网）
 //
 // 守三条：
-//   1. 钩子**不发网络请求**：静态返回「免费」text 窗口（0.3.0 起，见 usage.mjs 头注释的崩溃根因）
+//   1. 钩子**不发网络请求**：静态返回倍率计费说明 text 窗口（0.3.0 起，见 usage.mjs 头注释的崩溃根因）
 //   2. 未登录也返回同一个窗口 —— 它是产品事实，不是账号状态
 //   3. parseBilling / billingHeaders / csrfCode 作为纯函数仍然正确（它们描述的是上游契约，
 //      将来若要恢复真实额度查询，这些是现成的积木）
@@ -10,7 +10,7 @@ import { afterEach, test } from "node:test"
 import { __setHttpFetchForTest } from "../src/net.mjs"
 import assert from "node:assert/strict"
 
-import { billingEndpoint, billingHeaders, csrfCode, parseBilling, usageHook, FREE_DISPLAY } from "../src/hooks/usage.mjs"
+import { billingEndpoint, billingHeaders, csrfCode, parseBilling, usageHook, QUOTA_DISPLAY } from "../src/hooks/usage.mjs"
 import { CAPI_URL, OAUTH_BASE } from "../src/context.mjs"
 
 const realFetch = globalThis.fetch
@@ -61,14 +61,14 @@ const OAUTH_CREDS = {
 
 // ── 钩子契约 ───────────────────────────────────────────────────────────────
 
-test("usageHook：返回 { windows: [...] } 的 text 窗口，display 是「免费」且不编数字", async () => {
+test("usageHook：返回 { windows: [...] } 的 text 窗口，display 说明倍率计费且不编数字", async () => {
   const report = await usageHook()(COOKIE_CREDS)
   assert.deepEqual(Object.keys(report), ["windows"], "必须是 { windows: [...] } 形状（裸数组会被当成没配额度）")
   const windows = report.windows
   assert.equal(windows.length, 1)
   const w = windows[0]
-  assert.equal(w.display, FREE_DISPLAY)
-  assert.match(w.display, /免费/)
+  assert.equal(w.display, QUOTA_DISPLAY)
+  assert.match(w.display, /倍率/)
   assert.equal(w.name, "AI 问答")
   // aside: true = 纯文字窗格；没有 limit / unit —— 有就会渲染成「x / y」的数字进度条
   assert.equal(w.aside, true)
@@ -100,14 +100,14 @@ test("usageHook：入参是 getAuth() 函数也认，且不调用它（钩子不
     return COOKIE_CREDS
   })
   assert.equal(called, 0, "钩子不该解析凭据 —— 解析凭据 = 多一个炸点，而这里用不上")
-  assert.equal(windows.windows[0].display, FREE_DISPLAY)
+  assert.equal(windows.windows[0].display, QUOTA_DISPLAY)
 })
 
 test("usageHook：getAuth() 抛错也不影响（凭据来源与钩子解耦）", async () => {
   const report = await usageHook()(async () => {
     throw new Error("not signed in")
   })
-  assert.equal(report.windows[0].display, FREE_DISPLAY)
+  assert.equal(report.windows[0].display, QUOTA_DISPLAY)
 })
 
 // ── 上游契约的纯函数（描述 DescribeUserBillingStatus 的形状，恢复真实查询时的积木）──────

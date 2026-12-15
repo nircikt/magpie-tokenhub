@@ -419,7 +419,7 @@ test("⑦ config 钩子：用户带的 api.id 被保留并归一到 wire id", as
   await configHook()(cfg)
   const models = cfg.provider.tokenhub.models
 
-  const glm = models["GLM-5.3 Free"]
+  const glm = models["GLM-5.3 0.69x"]
   assert.ok(glm, "别名条目必须归一成展示名键")
   assert.equal(glm.apiId, "TokenHub/glm-5.3")
   assert.equal(glm.api.id, "TokenHub/glm-5.3", "api.id 必须是 wire id，不是别名")

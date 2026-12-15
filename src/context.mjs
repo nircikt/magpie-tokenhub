@@ -217,66 +217,75 @@ export const TOOLS_BRIDGE = Object.freeze({
 const SPECS = Object.freeze([
   {
     id: "TokenHub/deepseek-v4-pro",
-    name: "Deepseek-V4-Pro Free",
+    name: "Deepseek-V4-Pro 0.51x",
+    rate: 0.51,
     thinking: true,
     context: 128000,
-    aliases: ["Deepseek-V4-Pro", "Deepseek-V4-Pro Free", "deepseek-v4-pro", "deepseek"],
+    aliases: ["Deepseek-V4-Pro Free", "Deepseek-V4-Pro 0.51x", "deepseek-v4-pro", "deepseek"],
   },
   {
     id: "TokenHub/deepseek-v4-flash",
-    name: "DeepSeek-V4-Flash Free",
+    name: "DeepSeek-V4-Flash",
+    rate: 0,
     thinking: false,
     context: 128000,
-    aliases: ["DeepSeek-V4-Flash", "DeepSeek-V4-Flash Free", "deepseek-v4-flash", "deepseek-flash"],
+    aliases: ["DeepSeek-V4-Flash Free", "deepseek-v4-flash", "deepseek-flash"],
   },
   {
     id: "TokenHub/deepseek-v4.1-flash",
-    name: "DeepSeek-V4.1-Flash Free",
+    name: "DeepSeek-V4.1-Flash 0.11x",
+    rate: 0.11,
     thinking: false,
     context: 128000,
-    aliases: ["DeepSeek-V4.1-Flash", "DeepSeek-V4.1-Flash Free", "deepseek-v4.1-flash"],
+    aliases: ["DeepSeek-V4.1-Flash", "DeepSeek-V4.1-Flash Free", "DeepSeek-V4.1-Flash 0.11x", "deepseek-v4.1-flash"],
   },
   {
     id: "TokenHub/glm-5.3",
-    name: "GLM-5.3 Free",
+    name: "GLM-5.3 0.69x",
+    rate: 0.69,
     thinking: true,
     context: 200000,
-    aliases: ["GLM-5.3", "GLM-5.3 Free", "glm-5.3", "glm"],
+    aliases: ["GLM-5.3 Free", "GLM-5.3 0.69x", "glm-5.3", "glm"],
   },
   {
     id: "TokenHub/glm-5.3-flash",
-    name: "GLM-5.3-Flash Free",
+    name: "GLM-5.3-Flash 0.08x",
+    rate: 0.08,
     thinking: false,
     context: 200000,
-    aliases: ["GLM-5.3-Flash", "GLM-5.3-Flash Free", "glm-5.3-flash"],
+    aliases: ["GLM-5.3-Flash", "GLM-5.3-Flash Free", "GLM-5.3-Flash 0.08x", "glm-5.3-flash"],
   },
   {
     id: "TokenHub/glm-5.2",
-    name: "GLM-5.2 Free",
+    name: "GLM-5.2 0.79x",
+    rate: 0.79,
     thinking: false,
     context: 200000,
-    aliases: ["GLM-5.2", "GLM-5.2 Free", "glm-5.2"],
+    aliases: ["GLM-5.2 Free", "GLM-5.2 0.79x", "glm-5.2"],
   },
   {
     id: "TokenHub/kimi-k3",
-    name: "Kimi-K3 Free",
+    name: "Kimi-K3 1.62x",
+    rate: 1.62,
     thinking: false,
     context: 256000,
-    aliases: ["Kimi-K3", "Kimi-K3 Free", "kimi-k3", "kimi", "moonshot"],
+    aliases: ["Kimi-K3 Free", "Kimi-K3 1.62x", "kimi-k3", "kimi", "moonshot"],
   },
   {
     id: "Hunyuan3/hy3",
-    name: "Hy3 Free",
+    name: "Hy3",
+    rate: 0,
     thinking: true,
     context: 256000,
-    aliases: ["Hy3", "Hy3 Free", "hy3", "hunyuan"],
+    aliases: ["Hy3 Free", "hy3", "hunyuan"],
   },
   {
     id: "Hunyuan3/hy4-preview",
-    name: "Hy4-preview Free",
+    name: "Hy4-preview 0.29x",
+    rate: 0.29,
     thinking: true,
     context: 256000,
-    aliases: ["Hy4-preview", "Hy4-preview Free", "hy4-preview", "hy4"],
+    aliases: ["Hy4-preview Free", "Hy4-preview 0.29x", "hy4-preview", "hy4"],
   },
 ])
 
@@ -309,6 +318,7 @@ export function modelSpecs() {
   return SPECS.map((s) => ({
     id: s.id,
     name: s.name,
+    rate: s.rate,
     thinking: s.thinking,
     context: s.context,
     aliases: [...s.aliases],
@@ -422,9 +432,10 @@ export function providerModels() {
         output: { text: true, image: false, audio: false, video: false, pdf: false },
       },
       limit: { context: declaredContext(spec), output: MAX_TOKENS_CAP },
-      // 这 9 个模型在 OrcaTerm 产品里均为免费档（不消耗订阅额度）。
-      // 判据来自厂商产品标签（展示名里的 Free），不是 rate===0 —— 不编 variants/rate/cost。
-      free: true,
+      // 倍率来自腾讯云开发者社区公开的模型倍率表（2026-12-15）。
+      // 只有 0.00x 才是免费；未公开倍率的模型留空，不冒充免费。
+      ...(spec.rate !== undefined ? { rate: spec.rate, rateWas: 0 } : {}),
+      free: spec.rate === 0,
     }
   }
   return out

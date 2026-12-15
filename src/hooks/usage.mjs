@@ -14,7 +14,7 @@
 //   · cookie（uin + skey，旧链路）：`https://api.orcaterm.cloud.tencent.com/cgi/api`，cookie 为 `uin=…; skey=…`
 //   打错域名不会报鉴权错，只会「查不到额度」，看起来像接口没数据。
 //
-// ⚠ 0.3.0 起**钩子不再发网络请求**，直接返回一个「免费」文本窗口：
+// ⚠ 0.3.0 起**钩子不再发网络请求**，直接返回一个说明倍率计费的文本窗口：
 //   实测（2026-12-02）额度接口走直连时，响应头到了、读 body 时被 socket hang up；错误发生在
 //   directRequest resolve 之后，req.on("error") 已被清理 → unhandled 'error' → 插件宿主
 //   exit status 1 → 卡片「额度未知」**且 provider 同时不可用**（magpie quota 报
@@ -225,13 +225,13 @@ function parseJson(text) {
 }
 
 /** 卡片上显示的文字（窗口的 display） */
-export const FREE_DISPLAY = "免费"
+export const QUOTA_DISPLAY = "积分按模型倍率计"
 
 /**
- * 额度窗口：静态「免费」。
+ * 额度窗口：静态倍率说明。
  *
  * 不发网络、不读凭据 —— 未登录也返回同一个窗口（它是产品事实，不是账号状态）。
- * 唯一的硬约束是限流（10 次/分钟/账号），写进 display 让用户知道边界在哪。
+ * 硬约束是限流（10 次/分钟/车道）；积分余额不在这里查询，以客户端实时显示为准。
  *
  * ⚠ 返回形状是 **{ windows: [...] }**，不是裸数组：magpie 只认包了 windows 键的
  *   对象（chatbox-bulk 的 unknownUsage() 同款；裸数组会被当成「没配额度」→「未知」）。
@@ -242,7 +242,7 @@ export function usageHook() {
     windows: [
       {
         name: QUOTA_NAME,
-        display: FREE_DISPLAY,
+        display: QUOTA_DISPLAY,
         aside: true,
       },
     ],
