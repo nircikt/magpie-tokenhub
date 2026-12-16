@@ -1,10 +1,10 @@
 // tests/usage.test.mjs —— 额度钩子（纯单元，不联网）
 //
-// 守三条：
-//   1. 钩子**不发网络请求**：静态返回倍率计费说明 text 窗口（0.3.0 起，见 usage.mjs 头注释的崩溃根因）
-//   2. 未登录也返回同一个窗口 —— 它是产品事实，不是账号状态
-//   3. parseBilling / billingHeaders / csrfCode 作为纯函数仍然正确（它们描述的是上游契约，
-//      将来若要恢复真实额度查询，这些是现成的积木）
+// 守四条：
+//   1. 有凭据时查询 DescribeUserBillingStatus，返回真实 hunyuan_ai 窗口
+//   2. 请求任何一步失败都回退 text 窗口，不把异常抛给宿主
+//   3. 未登录返回同一个说明窗口
+//   4. parseBilling / billingHeaders / csrfCode 作为纯函数仍然正确
 
 import { afterEach, test } from "node:test"
 import { __setHttpFetchForTest } from "../src/net.mjs"
@@ -23,20 +23,6 @@ afterEach(() => {
 /** 造一份 BillingStatus 响应 */
 function billingResponse(stats, extra = {}) {
   return { data: { Response: { usageStats: stats, ...extra } } }
-}
-
-/** 把两层网络都拦住：httpFetch 注入点 + globalThis.fetch，任何一条被调用都算失败 */
-function guardNetwork() {
-  const hits = { httpFetch: 0, fetch: 0 }
-  __setHttpFetchForTest(async () => {
-    hits.httpFetch += 1
-    return new Response("{}", { status: 200 })
-  })
-  globalThis.fetch = async () => {
-    hits.fetch += 1
-    return new Response("{}", { status: 200 })
-  }
-  return hits
 }
 
 const COOKIE_CREDS = {
@@ -61,8 +47,8 @@ const OAUTH_CREDS = {
 
 // ── 钩子契约 ───────────────────────────────────────────────────────────────
 
-test("usageHook：返回 { windows: [...] } 的 text 窗口，display 说明倍率计费且不编数字", async () => {
-  const report = await usageHook()(COOKIE_CREDS)
+test("usageHook：查不到时返回 { windows: [...] } 的 text 窗口，display 说明倍率计费", async () => {
+  const report = await usageHook()(null)
   assert.deepEqual(Object.keys(report), ["windows"], "必须是 { windows: [...] } 形状（裸数组会被当成没配额度）")
   const windows = report.windows
   assert.equal(windows.length, 1)
@@ -76,30 +62,51 @@ test("usageHook：返回 { windows: [...] } 的 text 窗口，display 说明倍�
   assert.equal(w.unit, undefined)
 })
 
-test("usageHook：不发任何网络请求（httpFetch 与 globalThis.fetch 都不许碰）", async () => {
-  const hits = guardNetwork()
-  await usageHook()(COOKIE_CREDS)
-  await usageHook()(OAUTH_CREDS)
-  await usageHook()(null)
-  assert.equal(hits.httpFetch, 0, "httpFetch 被调用了 —— 这是 0.3.0 前导致宿主崩溃的那条路径")
-  assert.equal(hits.fetch, 0)
+test("usageHook：有凭据时返回真实 hunyuan_ai 额度窗口", async () => {
+  const seen = []
+  const report = await usageHook({
+    fetchImpl: async (url, init) => {
+      seen.push({ url, init })
+      return new Response(
+        JSON.stringify(billingResponse([{ feature: "hunyuan_ai", quotaLimit: "1000", quotaUsed: "230" }])),
+        { status: 200, headers: { "content-type": "application/json" } },
+      )
+    },
+  })(COOKIE_CREDS)
+  assert.equal(seen.length, 1, "有凭据才查询")
+  assert.equal(seen[0].init.method, "POST")
+  assert.deepEqual(report.windows[0], { name: "AI 问答", used: 230, remaining: 770, limit: 1000, unit: "次" })
+})
+
+test("usageHook：请求抛错 / 读 body 抛错 / 非 200 都回退静态窗口", async () => {
+  for (const fetchImpl of [
+    async () => { throw new Error("socket hang up") },
+    async () => ({ ok: true, text: async () => { throw new Error("read failed") } }),
+    async () => new Response("{}", { status: 503 }),
+  ]) {
+    const report = await usageHook({ fetchImpl })(COOKIE_CREDS)
+    assert.equal(report.windows[0].display, QUOTA_DISPLAY)
+    assert.equal(report.windows[0].aside, true)
+  }
 })
 
 test("usageHook：未登录 / 空参 / 非对象 → 同一个窗口（产品事实，不依赖账号）", async () => {
-  const expected = (await usageHook()(COOKIE_CREDS)).windows
+  const expected = [{ name: "AI 问答", display: QUOTA_DISPLAY, aside: true }]
   assert.deepEqual((await usageHook()(null)).windows, expected)
   assert.deepEqual((await usageHook()(undefined)).windows, expected)
   assert.deepEqual((await usageHook()({ type: "success" })).windows, expected)
   assert.deepEqual((await usageHook()("nope")).windows, expected)
 })
 
-test("usageHook：入参是 getAuth() 函数也认，且不调用它（钩子不需要凭据）", async () => {
+test("usageHook：入参是 getAuth() 函数也认", async () => {
   let called = 0
-  const windows = await usageHook()(async () => {
+  const windows = await usageHook({
+    fetchImpl: async () => new Response("{}", { status: 200 }),
+  })(async () => {
     called += 1
     return COOKIE_CREDS
   })
-  assert.equal(called, 0, "钩子不该解析凭据 —— 解析凭据 = 多一个炸点，而这里用不上")
+  assert.equal(called, 1)
   assert.equal(windows.windows[0].display, QUOTA_DISPLAY)
 })
 

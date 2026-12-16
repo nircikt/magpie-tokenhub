@@ -43,7 +43,7 @@ Models and multipliers (2026-12-15 public rate table):
 | `Hunyuan3/hy4-preview` | Hy4-preview 0.29x | 0.29x | ✓ | `256000` |
 <!-- END GENERATED:model-table -->
 
-Credits ≈ multiplier × input/output tokens. 0.00x models are currently free; limited-time free models may have daily allowances and switch to credits after they are spent. Rates and promotions change, so trust the client's live display. The plugin does not query a credits balance; all 9 models share the account's `hunyuan_ai` pool and upstream does not expose real token usage. 图片仅部分模型支持；currently `TokenHub/deepseek-v4.1-flash` and `TokenHub/kimi-k3`.
+Credits ≈ multiplier × input/output tokens. 0.00x models are currently free; limited-time free models may have daily allowances and switch to credits after they are spent. Rates and promotions change, so trust the client's live display. The usage card reads the account's `hunyuan_ai` monthly quota (shown as `used / limit 次`); actual credit consumption follows each model's multiplier. All 9 models share that quota, and upstream does not expose real token usage. 图片仅部分模型支持；currently `TokenHub/deepseek-v4.1-flash` and `TokenHub/kimi-k3`.
 
 <!-- BEGIN GENERATED:upstream-table 由 scripts/check.mjs 生成，勿手改 -->
 | 项 | 值 | 常量 |

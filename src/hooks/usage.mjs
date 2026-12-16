@@ -14,16 +14,11 @@
 //   · cookie（uin + skey，旧链路）：`https://api.orcaterm.cloud.tencent.com/cgi/api`，cookie 为 `uin=…; skey=…`
 //   打错域名不会报鉴权错，只会「查不到额度」，看起来像接口没数据。
 //
-// ⚠ 0.3.0 起**钩子不再发网络请求**，直接返回一个说明倍率计费的文本窗口：
-//   实测（2026-12-02）额度接口走直连时，响应头到了、读 body 时被 socket hang up；错误发生在
-//   directRequest resolve 之后，req.on("error") 已被清理 → unhandled 'error' → 插件宿主
-//   exit status 1 → 卡片「额度未知」**且 provider 同时不可用**（magpie quota 报
-//   "the plugin host is gone"）。这个接口的数字对用户没有决策价值（套餐 1000 次/月，实测
-//   计数长期为 0，真实约束是 10 次/分的限流），不值得为它冒宿主崩溃的风险。
-//   parseBilling 保留为纯函数（测试在用），下面 billingEndpoint / billingHeaders 也不再被钩子调用。
+// 0.3.0 曾因读 body 时未捕获 socket hang up 导致插件宿主退出，于是停掉了网络查询。
+// 现在重新接上，但把整个请求（含 res.text()）包在 try/catch + 超时里；失败只回退静态
+// 说明窗口，绝不把异常抛给宿主。
 //
-//   钩子返回的是 magpie 的 text 窗口：`{ name, used: 0, remaining: 100, display, text: true }`
-//   —— 与 chatbox-bulk / loomy 的写法一致，卡片直接显示 display 文字。**不编任何数字**。
+// 查不到额度时返回 text 窗口 `{ name, display, aside: true }`，卡片直接显示说明文字。
 
 import { CAPI_URL, OAUTH_BASE } from "../context.mjs"
 import { httpFetch } from "../net.mjs"
@@ -225,7 +220,38 @@ function parseJson(text) {
 }
 
 /** 卡片上显示的文字（窗口的 display） */
-export const QUOTA_DISPLAY = "积分按模型倍率计"
+export const QUOTA_DISPLAY = "0.00x–1.62x · 积分按模型倍率计"
+
+/** 查不到真实额度时的兜底窗口（也是未登录时的窗口） */
+function fallbackUsage() {
+  return {
+    windows: [
+      {
+        name: QUOTA_NAME,
+        display: QUOTA_DISPLAY,
+        aside: true,
+      },
+    ],
+  }
+}
+
+/** 真实额度：DescribeUserBillingStatus 的 hunyuan_ai 窗口（次数） */
+async function queryUsage(input, fetchImpl) {
+  const cred = credentialOf(await resolveAuth(input))
+  if (!cred) return null
+  const res = await fetchImpl(billingEndpoint(cred), {
+    method: "POST",
+    headers: billingHeaders(cred),
+    body: JSON.stringify({ action: BILLING_ACTION, data: {} }),
+    timeoutMs: TIMEOUT_MS,
+    signal: AbortSignal.timeout(TIMEOUT_MS),
+  })
+  if (!res || !res.ok) return null
+  const text = await res.text()
+  if (authRefused(text)) return null
+  const windows = parseBilling(parseJson(text))
+  return windows.length ? { windows } : null
+}
 
 /**
  * 额度窗口：静态倍率说明。
@@ -237,14 +263,13 @@ export const QUOTA_DISPLAY = "积分按模型倍率计"
  *   对象（chatbox-bulk 的 unknownUsage() 同款；裸数组会被当成「没配额度」→「未知」）。
  *   aside: true = 纯文字窗格，不参与限流路由。
  */
-export function usageHook() {
-  return async () => ({
-    windows: [
-      {
-        name: QUOTA_NAME,
-        display: QUOTA_DISPLAY,
-        aside: true,
-      },
-    ],
-  })
+export function usageHook(options = {}) {
+  const fetchImpl = typeof options.fetchImpl === "function" ? options.fetchImpl : httpFetch
+  return async (input) => {
+    try {
+      return (await queryUsage(input, fetchImpl)) ?? fallbackUsage()
+    } catch {
+      return fallbackUsage()
+    }
+  }
 }
