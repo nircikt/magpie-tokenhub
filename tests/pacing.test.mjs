@@ -7,7 +7,7 @@ import { test } from "node:test"
 
 import { createPacer } from "../src/pacing.mjs"
 import { MIN_REQUEST_INTERVAL_MS } from "../src/context.mjs"
-import { laneKeyOf } from "../src/hooks/loader.mjs"
+import { rateKeyOf } from "../src/hooks/loader.mjs"
 
 /** 造一个假时钟；sleep 记录时长并把时间往前拨 */
 function fakeClock(start = 1_000_000) {
@@ -157,38 +157,27 @@ test("tokens() 是只读诊断，不会把桶扣掉", () => {
   assert.equal(p.tokens("k"), 5, "连查两次结果不变")
 })
 
-// ── 车道键 = 「账号|agent」 ───────────────────────────────────────────────
-//
-// 轮转上线后同一个账号会同时在多条产品线（orcaterm / ssl / cvm / lighthouse）上出网。
-// 上游的 10 次/分钟配额是**按产品线算的**，所以节流也必须按产品线分桶：
-// 拿账号整体做键会让「orcaterm 打满」把同账号的 ssl 一起堵死，轮转等于白做。
+// ── 限流键 = 账号（2026-12-18 实测：10 次/滚动分钟，四条 agent 车道不增加容量）──
 
-test("按「账号|agent」分车道：A 号 orcaterm 桶空时，A 号 ssl 立刻可走", async () => {
+test("账号级分桶：A 号 10 次打满后第 11 次等窗口；B 号不受影响", async () => {
   const c = fakeClock()
   const p = createPacer({ now: c.now, sleep: c.sleep })
-  const laneOrcaterm = laneKeyOf("A", "orcaterm")
-  const laneSsl = laneKeyOf("A", "ssl")
-  assert.equal(laneOrcaterm, "A|orcaterm", "车道键形状必须是「账号|agent」")
-  assert.notEqual(laneOrcaterm, laneSsl, "同账号不同产品线必须是两条车道")
+  const a = rateKeyOf("A")
+  const b = rateKeyOf("B")
+  assert.equal(a, "A")
+  assert.notEqual(a, b)
 
-  // 把 A 号 orcaterm 车道的突发额度打空（默认容量 = 一分钟配额 10）
-  for (let i = 0; i < 10; i++) await p.wait(laneOrcaterm)
+  // 把 A 号的突发额度打空（默认容量 = 一分钟配额 10）
+  for (let i = 0; i < 10; i++) await p.wait(a)
   assert.equal(c.totalSlept(), 0, "前 10 次是突发额度，不该睡")
-  assert.ok(p.tokens(laneOrcaterm) < 1e-6, "orcaterm 车道应被扣空")
+  assert.ok(p.tokens(a) < 1e-6, "A 号应被扣空")
 
-  // 同账号的另一条道：额度独立，立刻放行（这正是轮转能救命的原因）
-  await p.wait(laneSsl)
-  assert.equal(c.totalSlept(), 0, "同账号的 ssl 车道不该被 orcaterm 拖慢")
+  // 另一个账号独立
+  await p.wait(b)
+  assert.equal(c.totalSlept(), 0, "B 号不该被 A 号拖慢")
 
-  // 另一个账号的同一产品线也独立
-  await p.wait(laneKeyOf("B", "orcaterm"))
-  assert.equal(c.totalSlept(), 0, "B 号的 orcaterm 车道也不该被 A 号拖慢")
-
-  // 回到 A 号 orcaterm：仍要等滚动窗口空出位置 —— 证明「分车道」不是「不分桶」
-  await p.wait(laneOrcaterm)
-  assert.ok(
-    c.totalSlept() >= 59_900,
-    `A 号 orcaterm 车道应等满滚动窗口，实际 ${c.totalSlept()}`,
-  )
-  assert.equal(c.naps.length, 1, "整个过程只该在 orcaterm 车道上睡过一次（别的车道没被拖慢）")
+  // A 号第 11 次：等滚动窗口
+  await p.wait(a)
+  assert.ok(c.totalSlept() >= 59_900, `A 号应等满滚动窗口，实际 ${c.totalSlept()}`)
+  assert.equal(c.naps.length, 1)
 })

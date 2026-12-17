@@ -13,7 +13,7 @@ import {
   ROTATE,
   credentialOf,
   failureResponse,
-  laneKeyOf,
+  rateKeyOf,
   loaderHook,
 } from "../src/hooks/loader.mjs"
 import { createPacer } from "../src/pacing.mjs"
@@ -92,7 +92,7 @@ test("D2：流式限流首帧 → 429 + Retry-After（不是 200 断流）", asy
   assert.ok(Number(res.headers.get("retry-after")) > 0)
 })
 
-test("D2：[ERROR] 额度用完帧 → 429（换道语义）", async () => {
+test("D2：[ERROR] 额度用完帧 → 429（账号级终态）", async () => {
   const res = await call("data: [ERROR]: 额度已用完\n\n")
   assert.equal(res.status, 429)
 })
@@ -134,11 +134,11 @@ test("D12：HTTP 429 状态优先于正文里的鉴权字样", async () => {
 
 // ── rt-auth P1-1：车道身份 = 账号，不是会轮换的 token ───────────────────
 
-test("P1-1：续期换了 access，车道键不变（冷却不会被忘掉）", () => {
+test("P1-1：续期换了 access，账号限流键不变（冷却不会被忘掉）", () => {
   const before = credentialOf({ ...AUTH, access: "jwt-aaa" })
   const after = credentialOf({ ...AUTH, access: "jwt-bbb" })
   assert.equal(before.key, after.key)
-  assert.equal(laneKeyOf(before.key, "orcaterm"), laneKeyOf(after.key, "orcaterm"))
+  assert.equal(rateKeyOf(before.key), rateKeyOf(after.key))
 })
 
 test("P1-1：不同账号仍然分道（隔离不能丢）", () => {

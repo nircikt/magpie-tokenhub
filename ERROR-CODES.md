@@ -23,7 +23,9 @@
 
 - `X-OrcaTerm-Action`: `completion | ask | review | done`，表示上游意图。
 - `Retry-After`: 429/额度耗尽时的权威重试秒数。
-- `x-tokenhub-agents-tried` / `x-tokenhub-agent`: 全部车道撞墙时，实际尝试过的 agent 与最后一条。
+- `x-tokenhub-rate-scope`: `account`（2026-12-18 实测：10 次/滚动 60 秒是账号级，不是每 agent）。
+- `x-tokenhub-window`: `60s`。
+- `x-tokenhub-agents-tried` / `x-tokenhub-agent`: 实际尝试过的 agent（现在 429 只打一条）。
 
 ## 不做的事
 

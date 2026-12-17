@@ -34,7 +34,7 @@ afterEach(() => __setHttpFetchForTest(null))
 test("normalizeOptions：默认 fresh / 并发夹紧 / lane 回退 / remoteImages 开关", () => {
   assert.equal(normalizeOptions({}).sessionMode, "fresh")
   assert.equal(normalizeOptions({ sessionMode: "reuse" }).sessionMode, "reuse")
-  assert.equal(normalizeOptions({ maxConcurrency: 99 }).maxConcurrency, 4)
+  assert.equal(normalizeOptions({ maxConcurrency: 99 }).maxConcurrency, 8)
   assert.equal(normalizeOptions({ maxConcurrency: -1 }).maxConcurrency >= 1, true)
   assert.equal(normalizeOptions({ lane: "ssl" }).lane, "ssl")
   assert.equal(normalizeOptions({ lane: "nope" }).lane, "orcaterm")

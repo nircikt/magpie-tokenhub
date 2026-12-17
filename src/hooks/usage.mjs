@@ -249,9 +249,17 @@ function configWindow(options = {}) {
 }
 
 function withConfig(base, options) {
+  const windows = Array.isArray(base?.windows) ? [...base.windows] : []
   const extra = configWindow(options)
-  if (!extra) return base
-  return { ...base, windows: [...(Array.isArray(base?.windows) ? base.windows : []), extra] }
+  if (extra) windows.push(extra)
+  // 2026-12-18 实测：高频调用后 DescribeUserBillingStatus 仍可能是 0/1000，
+  // 说明它不是实时扣减；卡片上必须说清，避免用户拿它做实时额度判断。
+  windows.push({
+    name: "额度说明",
+    display: "上游额度接口可能延迟；实际扣减以客户端实时显示为准",
+    aside: true,
+  })
+  return { ...base, windows }
 }
 
 /** 真实额度：DescribeUserBillingStatus 的 hunyuan_ai 窗口（次数） */

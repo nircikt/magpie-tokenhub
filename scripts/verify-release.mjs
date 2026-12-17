@@ -32,14 +32,14 @@ const guardMatch = read("src/hooks/refresh.mjs").match(/REFRESH_LEAD_GUARD_MS\s*
 const leadMin = Number(leadMatch?.[1] ?? 0)
 const guardMin = Number(guardMatch?.[1] ?? 0)
 // 并发运行时侧的夹取边界：**只读源码做断言**（不 import 后改 env，env 是进程级的）。
-//   · 静态声明恒为 1（package.json，上面已校验）
-//   · 默认/非法值回退 1；夹取上界 4（只有四条车道）；主名空白回退旧名
-const mcDefault1 = /if\s*\(\s*!Number\.isFinite\(n\)\s*\|\|\s*n\s*<\s*1\s*\)\s*return\s+1\b/.test(context)
-const mcClamp4 = /return\s+Math\.min\(\s*4\s*,/.test(context)
+//   · 静态声明默认 4（package.json，上面已校验）
+//   · 默认/非法值回退 4；夹取上界 8；主名空白回退旧名
+const mcDefault1 = /if\s*\(\s*!Number\.isFinite\(n\)\s*\|\|\s*n\s*<\s*1\s*\)\s*return\s+4\b/.test(context)
+const mcClamp4 = /return\s+Math\.min\(\s*8\s*,/.test(context)
 const mcAlias = /envAlias\(\s*"TOKENHUB_MAX_CONCURRENCY"\s*,\s*"ORCATERM_MAX_CONCURRENCY"\s*\)/.test(context)
-ok("③ magpie 契约字段", pkg.name === "magpie-tokenhub" && registry.package === "magpie-tokenhub" && registry.name === "TokenHub" && registry.providers?.includes("tokenhub") && pkg.magpie?.name === "TokenHub" && pkg.magpie?.providers?.tokenhub?.id === "tokenhub" && pkg.magpie?.maxConcurrency === 1 && /maxConcurrency:\s*opts\.maxConcurrency/.test(auth) && /normalizeOptions\(options\)/.test(auth) && /export const MAX_CONCURRENCY/.test(context) && mcDefault1 && mcClamp4 && mcAlias && leadMin > 0 && leadMin <= 90 && guardMin > leadMin && /type:\s*"api"[\s\S]*?prompts:/.test(methods) && /type:\s*"password"/.test(methods),
-  // 并发只有一处真相：package.json 声明默认值 1（静态），auth 读 context.MAX_CONCURRENCY（默认 1，env 可放开到 4）
-  `lead=${leadMin}min guard=${guardMin}min（guard 必须 > lead，否则到点那次会被自己的新鲜度短路）; maxConcurrency package=${pkg.magpie?.maxConcurrency} auth=MAX_CONCURRENCY（默认1=${mcDefault1} 上界4=${mcClamp4} 旧名回退=${mcAlias}）; cookie prompt=${/type:\s*"password"/.test(methods)}`)
+ok("③ magpie 契约字段", pkg.name === "magpie-tokenhub" && registry.package === "magpie-tokenhub" && registry.name === "TokenHub" && registry.providers?.includes("tokenhub") && pkg.magpie?.name === "TokenHub" && pkg.magpie?.providers?.tokenhub?.id === "tokenhub" && pkg.magpie?.maxConcurrency === 4 && /maxConcurrency:\s*opts\.maxConcurrency/.test(auth) && /normalizeOptions\(options\)/.test(auth) && /export const MAX_CONCURRENCY/.test(context) && mcDefault1 && mcClamp4 && mcAlias && leadMin > 0 && leadMin <= 90 && guardMin > leadMin && /type:\s*"api"[\s\S]*?prompts:/.test(methods) && /type:\s*"password"/.test(methods),
+  // 并发只有一处真相：package.json 声明默认值 4（静态），auth 读 normalizeOptions(options)（默认回退 4，env 可放开到 8）
+  `lead=${leadMin}min guard=${guardMin}min（guard 必须 > lead，否则到点那次会被自己的新鲜度短路）; maxConcurrency package=${pkg.magpie?.maxConcurrency} auth=normalizeOptions（默认4=${mcDefault1} 上界8=${mcClamp4} 旧名回退=${mcAlias}）; cookie prompt=${/type:\s*"password"/.test(methods)}`)
 
 // 4) 错误分流：终局码 + 429 优先 + retry-after
 const errors = read("src/errors.mjs")

@@ -107,21 +107,19 @@ SSE 帧里三套正文来源，必须都处理：
 
 1. **`name=<agent>` 是唯一的切换点**。请求体、请求头、响应形状、错误码在四条线上完全一致；
    没有第二条「选产品线」的通道。瞎编 agent 名上游回「服务繁忙」。
-2. **限流按 agent 分道**：10 次/分/**agent**，四条道互不挤占。所以「换道」是合法的提速手段，
-   但**额度仍是账号级单池**（`hunyuan_ai`，1000 次/月）——换道换不出额度。
-3. **`conversationId` 的尾缀随 agent**：`cid-<uuid v4>-<agent>`。换道时必须换尾缀，
-   否则上游会把两条产品线的对话接到同一个上下文里。
+2. **限流是账号级**：10 次/滚动 60 秒，四条 agent 车道**不**增加容量（2026-12-18 实测：
+   12 并发分散到 4 道仍只有 10 成功 + 2×429）。额度也是账号级单池（`hunyuan_ai`，1000 次/月）。
+3. **`conversationId` 的尾缀随 agent**：`cid-<uuid v4>-<agent>`。
 4. **`x-product` 恒为 `orcaterm`**（上游事实，四条线都一样）。它是 OAuth 链路的请求头，
    不随 `name=` 变化；不要把它当成 agent 的第二开关。
 
 实现约束：
 
-- `AGENTS` 的数组顺序就是轮转顺序（`orcaterm → ssl → cvm → lighthouse`）；
-  首选 agent 打头，其余按该顺序补全。
+- `AGENTS` 只用于显式选道（`lane` 选项 / 模型前缀）；不再为 429 自动轮转。
 - 模型 id 允许 `<agent>/<wire id>` 前缀；**首段命中 `AGENTS` 才算 agent**，
   `TokenHub` / `Hunyuan3` 是具名空间不是 agent（`tokenhub/TokenHub/glm-5.3` 不得被误判）。
-- 显式写前缀 = pinned，该请求不轮转。
-- 轮转只发生在「还没往客户端写任何字节」的阶段；流式响应已开写就不再换道。
+- 显式写前缀 = pinned；不写就用 `lane` 选项或默认 `orcaterm`。
+- 429 是账号级窗口，直接终局 429 + `Retry-After`，不再换道。
 
 ## 2. 模型表（只有这 9 个可对外暴露）
 
@@ -145,7 +143,7 @@ SSE 帧里三套正文来源，必须都处理：
 | 项 | 值 | 处理 |
 |---|---|---|
 | `max_tokens` 上限 | 8096 | 超过自动夹紧，不发上游 |
-| 限流 | 10 次/分钟/**agent**（四条道互不挤占）→ 单条车道最小间隔 6000ms | 打满返回 **HTTP 200 + `{"code":429}`**；可换道，额度不因此增加 |
+| 限流 | **账号级** 10 次/滚动 60 秒（四条 agent 车道不增加容量；2026-12-18 实测）→ 6000ms/次 | 打满返回 **HTTP 200 + `{"code":429}`**；终局 429，不换道 |
 | 额度 | `hunyuan_ai` 1000 次/月，**账号级单池**（四 agent、9 模型共用） | 用完归 429，不归 502 |
 | 有效上下文 | ~200000 字符（超出丢中间） | 超阈值裁最老轮次，保留 system + 最近 8 轮 |
 | 工具执行 | 上游**不执行**，只发 `action:"review"` | 转成可读说明；不做工具桥、不伪造 `tool_calls`，`tools` 恒空 |
@@ -173,7 +171,7 @@ export function staticModels(): Record<string, object>   // config 钩子用（m
 export function providerModels(): Record<string, object> // provider.models 用（capabilities.input 对象 + toolcall）
 
 // ── agent 维度（见 §1.5）──
-export const AGENTS = ["orcaterm", "ssl", "cvm", "lighthouse"]   // 数组顺序 = 轮转顺序
+export const AGENTS = ["orcaterm", "ssl", "cvm", "lighthouse"]   // 显式选道 + 诊断
 export const DEFAULT_AGENT = "orcaterm"        // TOKENHUB_AGENT 可覆盖，非法值回退
 export function chatUrlFor(agent): string      // `${BASE_V1}/chat?name=${agent}&mode=0&csrfCode=&sseresume=true`
 export function splitAgentModel(text): { agent: string, id: string }  // 首段命中 AGENTS 才算 agent
@@ -293,6 +291,7 @@ localhost/私网/链路本地地址直接跳过，失败保留原 URL。
 ### 会话与预算
 - `sessionMode:"fresh"`（默认）：每次新 cid + 全量 transcript。
 - `sessionMode:"reuse"`：同 `sessionID` 复用 cid、只发本轮输入；此模式禁用换道。
+- `maxConcurrency` 默认 4、上限 8（2026-12-18 实测 8 并发稳定；12 并发仍只有 10 成功）。
 - 上下文优先用 `trimTranscriptByTokens()`（最多 50k token，target 一半），char 阈值兜底；
   单条工具结果超过 20k 字符截断。
 - usage 帧与聚合 completion 都带估算的 `prompt_tokens` / `completion_tokens` / `total_tokens`。
@@ -314,8 +313,8 @@ export function modelsHook()   // async (getAuth) => Record<string, object>
 7. **`name=<agent>` 是唯一的选道方式**：不许加第二个「产品线」字段或请求头；
    `x-product` 恒为 `orcaterm`（上游事实），不要拿它当开关。
 8. **节流与罚都按车道（账号 + agent）**：`laneKeyOf(credKey, agent)`；罚整个账号会误伤另外三条道。
-9. **轮转只在还没写字节时发生**：流式响应一旦 return 就不可能换道；全部撞墙必须透 429
-   并带 `x-tokenhub-agents-tried` / `x-tokenhub-agent`，绝不空 200。
+9. **429 不换道**：账号级 10/min，换道没有意义；终局 429 带 `Retry-After`、
+   `x-tokenhub-rate-scope: account`、`x-tokenhub-window: 60s`，绝不空 200。
 10. **每次请求一个新 cid**：`cid-<uuid v4>-<agent>`；历史已经写进 transcript，复用 cid 会让上游
     再叠一份服务端历史。换道必须换 cid，不能沿用旧值。
 
@@ -326,7 +325,7 @@ export function modelsHook()   // async (getAuth) => Record<string, object>
   `\r` 行尾、半包、多行 `data:`、缺 `[DONE]`、429 信封、额度耗尽终局、401 判据、
   max_tokens 夹紧、裁剪边界、模型别名归一、`magpie` 元数据一致性。
 - agent 维度另测：模型 id 前缀解析（`ssl/glm-5.3`、`cvm/TokenHub/kimi-k3`、`tokenhub/TokenHub/glm-5.3`
-  不误判）、pinned 不轮转、429 换道顺序与全撞墙时的诊断头、`laneKeyOf` 车道隔离、
-  `newConversationId` 尾缀随 agent、`TOKENHUB_AGENT_ROTATION=0` 关闭轮转。
+  不误判）、pinned 不轮转、429 只打一次并带账号级诊断头、`laneKeyOf` 诊断键、
+  `rateKeyOf` 账号隔离、`newConversationId` 尾缀随 agent。
 - `scripts/check.mjs` 至少校验：入口可 import、只导出一个插件函数、provider id、模型数 = 9、
   README 版本与 package.json 一致、README 默认值表与源码一致（正则抽值，抽不到就 fail）。

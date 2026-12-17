@@ -154,7 +154,7 @@ test("prepareChat：前缀选道并置 pinned，模型仍归一成 wire id", () 
   assert.equal(auto.agent, DEFAULT_AGENT)
   assert.equal(auto.pinned, false)
 
-  // provider 前缀不算指定 agent：仍然自动轮转
+  // provider 前缀不算指定 agent：仍使用默认车道
   const routed = prepareChat({ model: "tokenhub/TokenHub/kimi-k3", messages: [] })
   assert.equal(routed.agent, DEFAULT_AGENT)
   assert.equal(routed.pinned, false)
@@ -188,54 +188,31 @@ test("ROTATE 是跨模块可取的符号（测试与实现拿同一个）", () =
 
 // ── 3. 轮转行为（端到端，mock 上游）────────────────────────────────────
 
-test("轮转：第一条道 429 → 立刻换下一条道拿到 200", async () => {
-  const calls = mockFetch((url, init, i) => (i === 0 ? rateLimitResponse() : sseResponse()))
-
-  const res = await callOnce({ model: "glm", messages: [{ role: "user", content: "hi" }], stream: true })
-  assert.equal(res.status, 200)
-  assert.equal(calls.length, 2, "应该只换一次道就成功")
-  assert.equal(agentOfUrl(calls[0].url), "orcaterm")
-  assert.equal(agentOfUrl(calls[1].url), "ssl")
-
-  // 换道之后 conversationId 的尾缀必须跟着换（否则两条产品线的上下文会串）
-  const first = JSON.parse(calls[0].init.body)
-  const second = JSON.parse(calls[1].init.body)
-  assert.match(first.conversationId, /-orcaterm$/)
-  assert.match(second.conversationId, /-ssl$/)
-  assert.notEqual(first.conversationId, second.conversationId)
-  // 每次请求都是新的 input.id（uuid v4），x-seqid 与它同值
-  assert.notEqual(first.input.id, second.input.id)
-  assert.equal(calls[1].init.headers["x-seqid"], second.input.id)
-  // 模型归一结果在两条道上必须一致
-  assert.equal(second.user.setting.model, "TokenHub/glm-5.3")
-})
-
-test("轮转：cookie 链路每条道都带自己的 csrfCode（skey 派生，与 agent 无关）", async () => {
-  const calls = mockFetch((url, init, i) => (i === 0 ? rateLimitResponse() : sseResponse()))
-  await callOnce({ model: "glm", messages: [{ role: "user", content: "hi" }] })
-  const expected = `csrfCode=${csrfCode("deadbeef")}`
-  for (const c of calls) assert.ok(c.url.includes(expected), `URL 必须带 ${expected}`)
-})
-
-test("轮转：四条道全撞墙才透 429，并带诊断头与 Retry-After", async () => {
+test("429 不换道：只打首选道一次，带账号级诊断头与 Retry-After", async () => {
   const calls = mockFetch(() => rateLimitResponse())
 
-  const res = await callOnce({ model: "glm", messages: [{ role: "user", content: "hi" }] })
+  const res = await callOnce({ model: "glm", messages: [{ role: "user", content: "hi" }], stream: true })
   assert.equal(res.status, 429)
-  assert.equal(calls.length, AGENTS.length, "四条道各打一次，不多打")
-  assert.deepEqual(
-    calls.map((c) => agentOfUrl(c.url)),
-    [...AGENTS],
-    "轮转顺序必须与 AGENTS 声明顺序一致",
-  )
+  assert.equal(calls.length, 1, "账号级 429 不该换道白打 4 次")
+  assert.equal(agentOfUrl(calls[0].url), DEFAULT_AGENT)
   assert.ok(Number(res.headers.get("retry-after")) >= 1, "429 必须带 Retry-After，否则宿主会反复打同一个号")
-  assert.equal(res.headers.get("x-tokenhub-agents-tried"), AGENTS.join(","))
-  assert.equal(res.headers.get("x-tokenhub-agent"), AGENTS[AGENTS.length - 1])
+  assert.equal(res.headers.get("x-tokenhub-agents-tried"), DEFAULT_AGENT)
+  assert.equal(res.headers.get("x-tokenhub-agent"), DEFAULT_AGENT)
+  assert.equal(res.headers.get("x-tokenhub-rate-scope"), "account")
+  assert.equal(res.headers.get("x-tokenhub-window"), "60s")
 
   const payload = await res.json()
   assert.equal(payload.error.type, "rate_limit_error")
   // 错误文案里绝不能出现 csrfCode（它是 skey 派生的凭据）
   assert.ok(!JSON.stringify(payload).includes("csrfCode="))
+})
+
+test("cookie 链路：429 这一次也带 csrfCode（skey 派生，与 agent 无关）", async () => {
+  const calls = mockFetch(() => rateLimitResponse())
+  await callOnce({ model: "glm", messages: [{ role: "user", content: "hi" }] })
+  const expected = `csrfCode=${csrfCode("deadbeef")}`
+  assert.equal(calls.length, 1)
+  assert.ok(calls[0].url.includes(expected), `URL 必须带 ${expected}`)
 })
 
 test("轮转：显式指定 agent（pinned）时绝不换道", async () => {
@@ -280,7 +257,7 @@ test("轮转：上游 500 信封不换道（不是限流，换道只会重复失
   assert.equal(res.status, 502)
 })
 
-test("轮转：状态行上的真 429（少数网关会正常用状态码）同样换道", async () => {
+test("状态行上的真 429：同样只打一次、直接 429", async () => {
   const calls = mockFetch((url, init, i) =>
     i === 0
       ? new Response(RATE_LIMIT_BODY, { status: 429, headers: { "content-type": "application/json" } })
@@ -288,12 +265,11 @@ test("轮转：状态行上的真 429（少数网关会正常用状态码）同�
   )
 
   const res = await callOnce({ model: "glm", messages: [{ role: "user", content: "hi" }] })
-  assert.equal(res.status, 200)
-  assert.equal(calls.length, 2)
-  assert.equal(agentOfUrl(calls[1].url), "ssl")
+  assert.equal(res.status, 429)
+  assert.equal(calls.length, 1)
 })
 
-test("轮转：非流式聚合阶段的 429 也能换道（此刻还没往客户端写任何字节）", async () => {
+test("非流式聚合阶段的 429：直接 429，不再换道", async () => {
   const calls = mockFetch((url, init, i) =>
     i === 0
       ? new Response(`data: ${RATE_LIMIT_BODY}\n\ndata: [DONE]\n\n`, {
@@ -304,18 +280,16 @@ test("轮转：非流式聚合阶段的 429 也能换道（此刻还没往客户
   )
 
   const res = await callOnce({ model: "glm", messages: [{ role: "user", content: "hi" }], stream: false })
-  assert.equal(calls.length, 2, "非流式聚合出的 429 应该换道重试")
-  assert.equal(agentOfUrl(calls[1].url), "ssl")
-  assert.equal(res.status, 200)
+  assert.equal(calls.length, 1)
+  assert.equal(res.status, 429)
 })
 
-test("轮转：换道不会重复计费——被限流那次不产生正文，成功那次只写一遍", async () => {
+test("429 不产生正文，也不会重复计费（只打一次）", async () => {
   const calls = mockFetch((url, init, i) => (i === 0 ? rateLimitResponse() : sseResponse()))
 
   const res = await callOnce({ model: "glm", messages: [{ role: "user", content: "hi" }], stream: false })
-  assert.equal(res.status, 200)
+  assert.equal(res.status, 429)
   const payload = await res.json()
-  assert.equal(payload.choices.length, 1)
-  assert.equal(payload.choices[0].message.content, "你好")
-  assert.equal(calls.length, 2)
+  assert.equal(payload.error.code, "rate_limited")
+  assert.equal(calls.length, 1)
 })

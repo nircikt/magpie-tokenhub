@@ -4,14 +4,14 @@
 // 上游一律用 `__setHttpFetchForTest` 注入（与 tests/loader.test.mjs、tests/rotation.test.mjs 同一套 mock 方式）。
 //
 // 覆盖的 8 个点：
-//   1. 状态行 429（"Too busy" + Retry-After: 7）四条道全失败 → 429 + retry-after=7（不是 502）
-//   2. 换道后下一请求不被坏道 60 秒拖住（pacer 语义 + 轮转跳过顺序）
+//   1. 状态行 429（"Too busy" + Retry-After: 7）→ 账号级 429 + retry-after=7（不是 502）
+//   2. 429 后账号冷却，下一请求立刻 429（不再出网、不等 60 秒）
 //   3. headKind("d")=undecided / 'data: …'=sse；逐字节 chunk 走 loader 得 200（不是 502）
 //   4. SSE JSON 错误帧：SESSION_EXPIRED → 401 + signIn=expired；{"code":429} → 换道 → 429
 //   5. fullContent 改写：state.sentContent 与最终正文都是 "xyzw!"（不是 abcxyzwxyzw!）
 //   6. 下游取消立刻取消上游 reader（不等下一块数据）
 //   7. staticModels() 的 api.id === apiId；config 钩子保留并归一用户带的 api.id
-//   8. rotationEnabled 空白主名回退旧名；MAX_CONCURRENCY 默认 1、上限 4
+//   8. rotationEnabled 空白主名回退旧名；MAX_CONCURRENCY 默认 4、上限 8
 //
 // 跑法：node --test --test-force-exit tests/redteam-regression.test.mjs
 
@@ -20,13 +20,13 @@ import assert from "node:assert/strict"
 
 import {
   headKind,
-  laneKeyOf,
   loaderHook,
+  rateKeyOf,
   rotationEnabled,
 } from "../src/hooks/loader.mjs"
 import { collectCompletion, parseDelta, translateSse } from "../src/wire.mjs"
 import { createPacer } from "../src/pacing.mjs"
-import { AGENTS, chatUrlFor, staticModels } from "../src/context.mjs"
+import { AGENTS, DEFAULT_AGENT, chatUrlFor, staticModels } from "../src/context.mjs"
 import { configHook } from "../src/hooks/config.mjs"
 import { __setHttpFetchForTest } from "../src/net.mjs"
 
@@ -126,13 +126,13 @@ function fakeClock(start = 1_000_000) {
   }
 }
 
-// ══ 1. 状态行 429（"Too busy" + Retry-After: 7）四条道全失败 ══════════════
+// ══ 1. 状态行 429（"Too busy" + Retry-After: 7）账号级终局 ══════════════
 //
 // 旧实现把 ROTATE 信号里的 httpStatus 丢了，最后靠「正文里有没有 rate limit 字样」猜，
 // "Too busy" 这种普通文案猜不出来 → 降成 502，Retry-After 头一起丢。
 // 宿主看到 502 只会重试同一个号，不会换号。
 
-test("① 四条道都是 HTTP 429 Too busy（Retry-After: 7）→ 最终 429 + retry-after=7，不是 502", async () => {
+test("① HTTP 429 Too busy（Retry-After: 7）→ 只打一次，429 + retry-after=7，不是 502", async () => {
   const calls = mockFetch(
     () =>
       new Response("Too busy", {
@@ -143,77 +143,63 @@ test("① 四条道都是 HTTP 429 Too busy（Retry-After: 7）→ 最终 429 + 
 
   const res = await makeSender()(BASIC_ARGS)
 
-  assert.equal(calls.length, AGENTS.length, "四条道各打一次，不多打")
+  assert.equal(calls.length, 1, "账号级 429 不换道，只打首选道一次")
   assert.equal(res.status, 429, "状态行 429 必须锁死 429，不能被正文猜成 502")
   assert.notEqual(res.status, 502)
   assert.equal(res.headers.get("retry-after"), "7", "上游权威 Retry-After 必须透传，不能被罚成 60")
 
   const payload = await res.json()
   assert.equal(payload.error.type, "rate_limit_error")
-  assert.equal(res.headers.get("x-tokenhub-agents-tried"), AGENTS.join(","))
+  assert.equal(res.headers.get("x-tokenhub-agents-tried"), DEFAULT_AGENT)
+  assert.equal(res.headers.get("x-tokenhub-rate-scope"), "account")
+  assert.equal(res.headers.get("x-tokenhub-window"), "60s")
 })
 
-// ══ 2. 换道后下一请求不被坏道 60 秒拖住 ═══════════════════════════════════
+// ══ 2. 429 后账号冷却，下一请求不被冷却拖住 ═══════════════════════════════
 //
 // 旧实现每次都从默认道（orcaterm）开始，而 `pacer.wait()` 会先睡满冷却 ——
 // 上一请求刚被限流的道把下一请求拖住一分钟，尽管 ssl 立刻可用。
 //
-// 修复后的顺序方案（也是本组用例钉的东西）：
-//   · `pacer.cooling(lane)` / `pacer.eligibleIn(lane)` 是**只读查询**（不扣令牌、不制造配额）；
-//   · 轮转外壳在**发送之前**按 `AGENTS` 顺序找第一条 `!cooling()` 的道，作为本次首选；
-//   · 因此「刚被罚的道」会被排到后面，`wait()` 根本不会在它上面睡。
-//
-// 两段验证：
-//   (a) pacer 语义：冷却道 cooling()=true / eligibleIn()=60000，健康道 0 且一次 sleep 都没有；
-//   (b) loader 顺序：orcaterm 恒 429、ssl 恒成功；第二次请求必须**先**打 ssl（不是先睡 60s）。
+// 现在是账号级：pacer 以账号为键；429 后整个账号冷却。两段验证：
+//   (a) pacer 语义：冷却账号 cooling()=true / eligibleIn()=60000，另一个账号 0；
+//   (b) loader：429 后第二个请求立刻 429，不再出网、不再等 60s。
 
-test("②(a) pacer：冷却道 cooling()=true / eligibleIn()=60000，健康道 0 且零 sleep", async () => {
+test("②(a) pacer：账号冷却后 eligibleIn()=60000，另一个账号仍可立刻发", async () => {
   const clock = fakeClock()
   const pacer = createPacer({ now: clock.now, sleep: clock.sleep, penaltyMs: 60_000 })
 
-  const laneOrcaterm = laneKeyOf("acct", "orcaterm")
-  const laneSsl = laneKeyOf("acct", "ssl")
+  const acct = rateKeyOf("acct")
+  const other = rateKeyOf("other")
 
-  // 第一请求在 orcaterm 上撞 429 → loader 会罚这条道（这里直接调等价动作）
-  pacer.penalize(laneOrcaterm)
+  pacer.penalize(acct)
 
-  assert.equal(pacer.cooling(laneOrcaterm), true, "被罚的车道必须报告「正在冷却」")
-  assert.equal(pacer.cooling(laneSsl), false, "同账号的另一条道不该被连坐")
-  assert.equal(pacer.eligibleIn(laneOrcaterm), 60_000, "冷却道要等满 60s")
-  assert.equal(pacer.eligibleIn(laneSsl), 0, "健康道现在就能发 —— 这就是跳过它的依据")
+  assert.equal(pacer.cooling(acct), true, "账号必须报告「正在冷却」")
+  assert.equal(pacer.cooling(other), false, "另一个账号不该被连坐")
+  assert.equal(pacer.eligibleIn(acct), 60_000, "冷却账号要等满 60s")
+  assert.equal(pacer.eligibleIn(other), 0, "另一个账号现在就能发")
 
-  // 健康道立刻放行：一次 sleep 都不该发生（旧行为会先睡 60000）
-  await pacer.wait(laneSsl)
-  assert.equal(clock.naps.length, 0, "健康道不该产生任何等待")
+  await pacer.wait(other)
+  assert.equal(clock.naps.length, 0, "另一个账号不该产生任何等待")
 
-  // 对照：真去打冷却道就得等满 60s —— 这正是轮转要跳过的代价
-  await pacer.wait(laneOrcaterm)
+  await pacer.wait(acct)
   assert.equal(clock.naps.length, 1)
-  assert.ok(clock.naps[0] >= 59_000, `冷却道应等约 60s，实际 ${clock.naps[0]}ms`)
+  assert.ok(clock.naps[0] >= 59_000, `冷却账号应等约 60s，实际 ${clock.naps[0]}ms`)
 })
 
-test("②(b) loader：orcaterm 恒 429 / ssl 恒成功 → 第二次请求直接打 ssl，不等冷却", async () => {
+test("②(b) loader：429 后账号冷却，第二个请求立刻 429（不再打上游、不等 60s）", async () => {
   // minIntervalMs: 1 —— 让 pacer.wait() 真的被调用（闸没关），
   // 但只有冷却道才会睡 60000ms；健康道的桶是满的，wait() 立即返回。
   const send = makeSender({ minIntervalMs: 1 })
 
-  const calls = mockFetch((url, init, i) =>
-    i === 0
-      ? new Response("Too busy", { status: 429, headers: { "retry-after": "7" } })
-      : sseResponse(SSE_OK),
-  )
+  const calls = mockFetch(() => new Response("Too busy", { status: 429, headers: { "retry-after": "7" } }))
 
-  // 第一次：orcaterm 429 → 换到 ssl 成功（orcaterm 车道被罚 60s）
+  // 第一次：429 → 账号冷却（不换道）
   const first = await send()
-  assert.equal(first.status, 200)
+  assert.equal(first.status, 429)
   await first.text()
-  assert.deepEqual(
-    calls.map((c) => agentOfUrl(c.url)),
-    ["orcaterm", "ssl"],
-    "第一次应先在 orcaterm 撞墙、再换 ssl",
-  )
+  assert.equal(calls.length, 1)
 
-  // 第二次：必须跳过仍在冷却的 orcaterm，直接打 ssl，且不能真的睡 60s
+  // 第二次：账号仍在冷却，必须立刻 429，不再打上游
   const startedAt = Date.now()
   const timeout = new Promise((_, reject) => {
     const timer = setTimeout(() => reject(new Error("第二个请求被冷却道拖住了（>3s）")), 3000)
@@ -222,10 +208,9 @@ test("②(b) loader：orcaterm 恒 429 / ssl 恒成功 → 第二次请求直接
   const second = await Promise.race([send(), timeout])
   const elapsedMs = Date.now() - startedAt
 
-  assert.equal(second.status, 200)
+  assert.equal(second.status, 429)
   await second.text()
-  assert.equal(calls.length, 3, "第二次只该打一条道（ssl），不该再去碰 orcaterm")
-  assert.equal(agentOfUrl(calls[2].url), "ssl", "第二次请求必须首选健康道 ssl")
+  assert.equal(calls.length, 1, "冷却中的账号不该再次出网")
   assert.ok(elapsedMs < 2000, `第二次请求不该等冷却，实际 ${elapsedMs}ms`)
 })
 
@@ -289,13 +274,13 @@ test("④ collectCompletion：SSE 里的 SESSION_EXPIRED 帧 → 抛 statusCode=
   )
 })
 
-test("④ loader：SSE 里的 {\"code\":429,\"message\":\"busy\"} 帧 → 换道，最终归一成 429", async () => {
+test("④ loader：SSE 里的 {\"code\":429,\"message\":\"busy\"} 帧 → 账号级 429，只打一次", async () => {
   const calls = mockFetch(() => sseResponse(frameText({ code: 429, message: "busy" })))
 
   const res = await makeSender()(BASIC_ARGS)
 
   assert.equal(res.status, 429, "SSE 里的限流帧必须归一成 429（宿主才会换号）")
-  assert.equal(calls.length, AGENTS.length, "四条道都会被试过（每条的帧都是 429）")
+  assert.equal(calls.length, 1, "账号级 429 不再换道")
   const payload = await res.json()
   assert.equal(payload.error.type, "rate_limit_error")
 })
@@ -463,19 +448,20 @@ async function freshContext() {
   return import(new URL(`../src/context.mjs?redteam=${contextImportSeq}`, import.meta.url).href)
 }
 
-test("⑧ MAX_CONCURRENCY：默认 1，显式 2..4 放开，超过 4 夹到 4，非法值回退 1", async () => {
+test("⑧ MAX_CONCURRENCY：默认 4，显式 1..8 放开，超过 8 夹到 8，非法值回退 4", async () => {
   await withEnv({ TOKENHUB_MAX_CONCURRENCY: undefined, ORCATERM_MAX_CONCURRENCY: undefined }, async () => {
-    assert.equal((await freshContext()).MAX_CONCURRENCY, 1, "默认必须是 1（上游并发会 ECONNRESET）")
+    assert.equal((await freshContext()).MAX_CONCURRENCY, 4, "默认 4（实测 8 并发稳定）")
   })
 
   for (const [value, expected] of [
     ["2", 2],
     ["4", 4],
-    ["9", 4],
-    ["100", 4],
-    ["0", 1],
-    ["-3", 1],
-    ["abc", 1],
+    ["8", 8],
+    ["9", 8],
+    ["100", 8],
+    ["0", 4],
+    ["-3", 4],
+    ["abc", 4],
   ]) {
     await withEnv({ TOKENHUB_MAX_CONCURRENCY: value, ORCATERM_MAX_CONCURRENCY: undefined }, async () => {
       assert.equal((await freshContext()).MAX_CONCURRENCY, expected, `TOKENHUB_MAX_CONCURRENCY=${value}`)

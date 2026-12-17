@@ -19,7 +19,7 @@ export function normalizeOptions(raw = {}) {
   const remote = src.remoteImages
   return {
     sessionMode: mode === "reuse" ? "reuse" : "fresh",
-    maxConcurrency: clampInt(src.maxConcurrency, 1, 4, MAX_CONCURRENCY),
+    maxConcurrency: clampInt(src.maxConcurrency, 1, 8, MAX_CONCURRENCY),
     // 默认开启，但只对支持视觉的模型；显式 false/0/"0"/"off" 关闭。
     remoteImages: !(remote === false || remote === 0 || remote === "0" || remote === "off" || remote === "false"),
     lane: AGENTS.includes(lane) ? lane : DEFAULT_AGENT,

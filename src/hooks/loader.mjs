@@ -531,6 +531,11 @@ function errorResponse(status, message, { type, code, signIn, retryAfterSec } = 
   if (signIn) headers[SIGN_IN_HEADER] = signIn
   // 429 必须带 Retry-After，否则宿主只当"临时错误"反复打同一个号（INTEGRATION §1.7）
   if (retryAfterSec) headers["retry-after"] = String(Math.max(1, Math.round(retryAfterSec)))
+  // 诊断：2026-12-18 实测 429 是账号级 10 次/滚动分钟，不是每 agent。
+  if (status === 429) {
+    headers["x-tokenhub-rate-scope"] = "account"
+    headers["x-tokenhub-window"] = "60s"
+  }
 
   const kind = type ?? defaultType(status)
   let payload
@@ -986,25 +991,29 @@ export function parseInitBody(body) {
 
 // ── 主流程 ───────────────────────────────────────────────────────────
 
-/**
- * 节流 / 冷却的**车道键**：账号 + agent。
- *
- * 为什么不是只用账号：上游限流是「10 次/分/**agent**」，四条产品线各一条道
- * （额度池才是账号级单池）。只按账号分车道会让四个 agent 共用 10 次/分，
- * 白白浪费 3/4 的突发容量 —— 这正是「协议最快」的那部分。
- */
+/** 车道键（只用于诊断 / 固定产品线；**不参与限流分桶**）。 */
 export function laneKeyOf(credKey, agent) {
   return `${String(credKey ?? "")}|${String(agent || DEFAULT_AGENT)}`
 }
 
-/** 罚某一条车道（账号+agent），不是整个账号。 */
+/**
+ * 限流键：**只按账号**。
+ *
+ * 2026-12-18 实测：12 并发分散到 4 条 agent 车道，仍然只有 10 个成功、2 个 429；
+ * 随后每车道补 1 个全部 429。上游是账号级 10 次/滚动分钟，不是 10 次/agent。
+ */
+export function rateKeyOf(credKey) {
+  return String(credKey ?? "").trim() || "*"
+}
+
+/** 罚整个账号（上游 429 是账号级窗口）。 */
 async function penalizeLane(state, cred, agent, retryAfterSec) {
   if (!state?.pacer || !cred?.key) return
   // 上游给了权威 Retry-After 就用它（上限 5 分钟，防止异常值把车道锁死）；
   // 拿不到才用本地默认 60s（红队 rt-auth P2-9：上游说 7s，插件自己罚 60s）。
   const sec = Number(retryAfterSec)
   const ms = Number.isFinite(sec) && sec > 0 ? Math.min(sec, 300) * 1000 : undefined
-  safeCall(() => state.pacer.penalize(laneKeyOf(cred.key, agent), ms))
+  safeCall(() => state.pacer.penalize(rateKeyOf(cred.key), ms))
 }
 
 /** @deprecated 保留给旧调用点：等价于「罚默认车道」。新代码一律用 penalizeLane。 */
@@ -1140,8 +1149,9 @@ async function handleChat(args, creds, state) {
  */
 async function rotateOverAgents(body, cred, prepared, state) {
   const base = [prepared.agent, ...AGENTS.filter((a) => a !== prepared.agent)]
-  // reuse 模式复用服务端历史，换道会造成新车道没有上下文；因此只在 fresh 模式轮转。
-  const canRotate = rotationEnabled() && !prepared.pinned && state.sessionMode !== "reuse" && base.length > 1
+  // 429 是账号级窗口，换道不会恢复额度，只会把一次失败放大成最多 4 次无效请求。
+  // 车道只保留“显式 pinned”语义（模型前缀 / lane 选项），不再自动轮转。
+  const canRotate = false
   const tried = []
   let last = null
 
@@ -1226,7 +1236,7 @@ function terminalRateLimited(state, cred, { tried, lastAgent, retryAfterSec, mes
 function isCooling(state, cred, agent) {
   const pacer = state?.pacer
   if (!pacer || typeof pacer.cooling !== "function" || !cred?.key) return false
-  return Boolean(safeCall(() => pacer.cooling(laneKeyOf(cred.key, agent)), false))
+  return Boolean(safeCall(() => pacer.cooling(rateKeyOf(cred.key)), false))
 }
 
 /**
@@ -1237,7 +1247,7 @@ function rankLanes(state, cred, base) {
   const pacer = state?.pacer
   if (!pacer || typeof pacer.eligibleIn !== "function" || !cred?.key) return base
   const waitOf = (agent) => {
-    const n = safeCall(() => Number(pacer.eligibleIn(laneKeyOf(cred.key, agent))), 0)
+    const n = safeCall(() => Number(pacer.eligibleIn(rateKeyOf(cred.key))), 0)
     return Number.isFinite(n) && n > 0 ? n : 0
   }
   return base
@@ -1255,7 +1265,7 @@ function earliestCooldownSec(state, cred, lanes = AGENTS) {
   if (!cred?.key || typeof state?.pacer?.eligibleIn !== "function") return undefined
   let best = Infinity
   for (const agent of lanes) {
-    const wait = Number(state.pacer.eligibleIn(laneKeyOf(cred.key, agent)))
+    const wait = Number(state.pacer.eligibleIn(rateKeyOf(cred.key)))
     if (Number.isFinite(wait) && wait >= 0) best = Math.min(best, wait)
   }
   return Number.isFinite(best) && best > 0 ? Math.ceil(best / 1000) : undefined
@@ -1270,7 +1280,7 @@ function earliestCooldownSec(state, cred, lanes = AGENTS) {
  *   的时候。流式响应一旦 return，就不可能再轮转（写了半截再换道 = 正文重复）。
  */
 async function sendOnce(body, cred, prepared, state, agent) {
-  const lane = laneKeyOf(cred.key, agent)
+  const lane = rateKeyOf(cred.key)
   // fresh（默认）：每次新 cid + 全量 transcript，避免上游再叠一份服务端历史。
   // reuse（实验）：复用 cid + 只发本轮输入，依赖上游 `sseresume=true` 的会话记忆。
   const sessionId = String(body?.sessionID ?? body?.session_id ?? "").trim()

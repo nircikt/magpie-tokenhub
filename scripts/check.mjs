@@ -196,13 +196,13 @@ if (pkg) {
   const mc = meta.maxConcurrency
   ok(mc === undefined || (Number.isInteger(mc) && mc >= 1 && mc <= 1000),
     "magpie.maxConcurrency 是 1-1000 的整数或未设置", "超出范围会被忽略", `现在是 ${mc}`)
-  // 默认 1：实测并发 2 时上游 5 秒后 ECONNRESET 并发中的那个请求，改回 1 连测 6 次全过。
-  // 车道轮换是**同一请求内顺序换道**，不吃并发宽度；放开走 TOKENHUB_MAX_CONCURRENCY=2..4。
+  // 默认 4：2026-12-18 实测 8 并发稳定、12 并发仍只有 10 成功（账号级 10/min）。
+  // 车道不再承担四倍速率；429 不换道。TOKENHUB_MAX_CONCURRENCY 可覆盖到 1..8。
   // ⚠ 这里只校验**静态声明**（package.json 读不到环境变量）：运行时 auth.maxConcurrency 读的是
   //   src/context.mjs 的 MAX_CONCURRENCY，env 能临时放开到 2–4，所以「两处必须相等」不成立。
-  //   运行时那一侧的默认 1 / 上界 4 由 ⑤ 里的源码断言守着（不 import、不改 env）。
-  ok(mc === 1, "magpie.maxConcurrency = 1（静态声明恒为 1；env 只能临时放开）",
-    "静态声明必须是 1，否则与 context.MAX_CONCURRENCY 的默认值打架", `现在是 ${mc}`)
+  //   运行时那一侧的默认 4 / 上界 8 由 ⑤ 里的源码断言守着（不 import、不改 env）。
+  ok(mc === 4, "magpie.maxConcurrency = 4（静态声明默认 4；env 可覆盖到 1..8）",
+    "静态声明必须是 4，与 context.MAX_CONCURRENCY 的默认值一致", `现在是 ${mc}`)
 
   // providers 段是宿主的注册面：键就是 provider id，id/name 必须自洽
   const providers = meta.providers && typeof meta.providers === "object" ? meta.providers : {}
@@ -494,17 +494,17 @@ if (ctxSrc !== null) {
     if (!/export\s+const\s+MAX_CONCURRENCY\s*=/.test(src)) {
       problems.push("找不到 `export const MAX_CONCURRENCY`")
     }
-    if (!/if\s*\(\s*!Number\.isFinite\(n\)\s*\|\|\s*n\s*<\s*1\s*\)\s*return\s+1\b/.test(src)) {
-      problems.push("默认/非法值必须回退 1：找不到 `if (!Number.isFinite(n) || n < 1) return 1`")
+    if (!/if\s*\(\s*!Number\.isFinite\(n\)\s*\|\|\s*n\s*<\s*1\s*\)\s*return\s+4\b/.test(src)) {
+      problems.push("默认/非法值必须回退 4：找不到 `if (!Number.isFinite(n) || n < 1) return 4`")
     }
-    if (!/return\s+Math\.min\(\s*4\s*,/.test(src)) {
-      problems.push("夹取上界必须是 4（只有四条车道）：找不到 `return Math.min(4, …)`")
+    if (!/return\s+Math\.min\(\s*8\s*,/.test(src)) {
+      problems.push("夹取上界必须是 8：找不到 `return Math.min(8, …)`")
     }
     if (!/envAlias\(\s*"TOKENHUB_MAX_CONCURRENCY"\s*,\s*"ORCATERM_MAX_CONCURRENCY"\s*\)/.test(src)) {
       problems.push("主名空白时必须回退旧名：找不到 `envAlias(\"TOKENHUB_MAX_CONCURRENCY\", \"ORCATERM_MAX_CONCURRENCY\")`")
     }
     ok(problems.length === 0,
-      "context.MAX_CONCURRENCY：默认/非法回退 1、夹取上界 4、主名空白回退旧名",
+      "context.MAX_CONCURRENCY：默认/非法回退 4、夹取上界 8、主名空白回退旧名",
       problems.join("\n      "),
       "改 src/context.mjs 的 MAX_CONCURRENCY 时同步改这里（README 的产品线与限流小节写的也是这三条）")
   }
@@ -713,8 +713,8 @@ function renderUpstreamTable() {
   if (typeof C.MIN_REQUEST_INTERVAL_MS === "number") {
     const perMin = 60000 / C.MIN_REQUEST_INTERVAL_MS
     const perMinText = Number.isInteger(perMin) ? String(perMin) : perMin.toFixed(1)
-    // 间隔是按**车道**（账号 + agent）算的，四条道各有自己的窗口 —— 别再写成「每账号」
-    lines.push(`| 同车道最小间隔 | \`${C.MIN_REQUEST_INTERVAL_MS}\` ms，即 \`${perMinText}\` 次每分钟每车道（账号 + agent） | \`MIN_REQUEST_INTERVAL_MS\` |`)
+    // 2026-12-18 实测：限流是账号级 10 次/滚动分钟，四条 agent 车道不增加容量。
+    lines.push(`| 账号级最小间隔 | \`${C.MIN_REQUEST_INTERVAL_MS}\` ms，即 \`${perMinText}\` 次每分钟每账号（四条 agent 车道共享） | \`MIN_REQUEST_INTERVAL_MS\` |`)
   }
   for (const c of urls) {
     if (used.has(c.name)) continue
@@ -1028,7 +1028,7 @@ console.log(`\n  通过 ${passes.length} · 警告 ${warns.length} · 失败 ${f
 // 这个脚本只能查「能查的那部分」。剩下几件事它看不见，漏了照样出事 —— 而且通常不报错。
 console.log("  它看不到的：")
 console.log("    真上游连通性 —— 只有真凭据打一次才能确认 NEED_UIN_AND_SKEY 没变")
-console.log("    429 真实命中 —— 6000ms 间隔是推算值，实测需要打出限流")
+console.log("    429 真实命中 —— 已实测为账号级 10 次/60s；复测用 scripts/loadtest.mjs --yes")
 console.log("    SSE 半包 / \\r 行尾 —— 属于 tests/ 的单元测试，不是这里的事\n")
 
 process.exit(fails.length > 0 ? 1 : 0)

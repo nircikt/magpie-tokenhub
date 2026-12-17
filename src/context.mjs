@@ -160,23 +160,22 @@ export const TRIM_TARGET_CHARS = 100_000
 // 所以这里的「轮」就是一条消息，不是一问一答两条）
 export const KEEP_RECENT_MESSAGES = 8
 
-// 限流：10 次/分钟/账号 → 同账号相邻两次请求最小间隔 6000ms
+// 限流：**账号级** 10 次/滚动分钟（2026-12-18 实测，与 agent 无关）→ 6000ms/次
 export const MIN_REQUEST_INTERVAL_MS = 6000
 
 /**
  * 同时允许几个请求在飞（宿主契约 auth.maxConcurrency 的唯一来源）。
  *
- * 默认 1，理由来自实测而不是保守：上游额度按账号共享、与官方桌面客户端共用一个池，
- * maxConcurrency=2 时实测并发中的那个请求 5 秒后被上游 ECONNRESET，改回 1 后连测 6 次全过。
- * 车道轮换（orcaterm/ssl/cvm/lighthouse）是**同一请求内顺序换道**，不靠并发，所以 1 不损失轮换收益。
+ * 2026-12-18 实测：8 并发稳定全成功；12 并发恰好 10 成功 + 2 个 429（账号级 10 次/分钟）。
+ * 所以默认取 4（突发更快、尾延迟更低），上限 8（再高也只会撞 10/min 窗口）。
+ * 车道只用于产品线/pinning，不再承担“四倍速率”；429 不再换道。
  *
- * `TOKENHUB_MAX_CONCURRENCY=2..4` 可显式放开（四条车道各自的限流窗口互不占位时才有意义）；
- * 超过 4 没有意义（只有 4 条车道），clamp 到 [1, 4]。
+ * `TOKENHUB_MAX_CONCURRENCY=1..8` 可覆盖，clamp 到 [1, 8]。
  */
 export const MAX_CONCURRENCY = (() => {
   const n = Number(String(envAlias("TOKENHUB_MAX_CONCURRENCY", "ORCATERM_MAX_CONCURRENCY") ?? "").trim())
-  if (!Number.isFinite(n) || n < 1) return 1
-  return Math.min(4, Math.floor(n))
+  if (!Number.isFinite(n) || n < 1) return 4
+  return Math.min(8, Math.floor(n))
 })()
 
 /**

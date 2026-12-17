@@ -51,8 +51,8 @@ test("usageHook：查不到时返回 { windows: [...] } 的 text 窗口，displa
   const report = await usageHook()(null)
   assert.deepEqual(Object.keys(report), ["windows"], "必须是 { windows: [...] } 形状（裸数组会被当成没配额度）")
   const windows = report.windows
-  assert.equal(windows.length, 1)
-  const w = windows[0]
+  assert.equal(windows.length, 2, "额度窗 + 额度延迟说明")
+  const w = windows.find((x) => x.name === "AI 问答")
   assert.equal(w.display, QUOTA_DISPLAY)
   assert.match(w.display, /倍率/)
   assert.equal(w.name, "AI 问答")
@@ -60,6 +60,7 @@ test("usageHook：查不到时返回 { windows: [...] } 的 text 窗口，displa
   assert.equal(w.aside, true)
   assert.equal(w.limit, undefined)
   assert.equal(w.unit, undefined)
+  assert.ok(windows.some((x) => x.name === "额度说明" && /延迟/.test(x.display)))
 })
 
 test("usageHook：有凭据时返回真实 hunyuan_ai 额度窗口", async () => {
@@ -91,11 +92,14 @@ test("usageHook：请求抛错 / 读 body 抛错 / 非 200 都回退静态窗口
 })
 
 test("usageHook：未登录 / 空参 / 非对象 → 同一个窗口（产品事实，不依赖账号）", async () => {
-  const expected = [{ name: "AI 问答", display: QUOTA_DISPLAY, aside: true }]
-  assert.deepEqual((await usageHook()(null)).windows, expected)
-  assert.deepEqual((await usageHook()(undefined)).windows, expected)
-  assert.deepEqual((await usageHook()({ type: "success" })).windows, expected)
-  assert.deepEqual((await usageHook()("nope")).windows, expected)
+  const check = (report) => {
+    assert.deepEqual(report.windows[0], { name: "AI 问答", display: QUOTA_DISPLAY, aside: true })
+    assert.equal(report.windows[1].name, "额度说明")
+  }
+  check(await usageHook()(null))
+  check(await usageHook()(undefined))
+  check(await usageHook()({ type: "success" }))
+  check(await usageHook()("nope"))
 })
 
 test("usageHook：入参是 getAuth() 函数也认", async () => {

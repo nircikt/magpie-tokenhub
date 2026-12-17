@@ -1,6 +1,6 @@
 # magpie-tokenhub
 
-> `1.1.0` · provider id：`tokenhub` · 展示名：TokenHub
+> `1.2.0` · provider id：`tokenhub` · 展示名：TokenHub
 
 Unofficial (非官方) magpie provider plugin for Tencent Cloud TokenHub, a shared backend for OrcaTerm / SSL / CVM / Lighthouse. 9 models, WeChat sign-in, OAuth renewal, SSE translation, and four-lane rate-limit rotation. No MCP tools.
 
@@ -52,7 +52,7 @@ Saved through `magpie plugin options tokenhub '<json>'`; `magpie.options` in `pa
 | Key | Values | Meaning |
 |---|---|---|
 | `sessionMode` | `fresh` (default) / `reuse` | `fresh`: new cid + full transcript each request. `reuse`: same cid + only the current turn for the same `sessionID` (lane rotation is disabled in this mode). |
-| `maxConcurrency` | `1–4` | Per-account in-flight requests; default 1 because higher values have caused upstream resets. |
+| `maxConcurrency` | `1–8` | Per-account in-flight requests; default 4. Measured: 8 concurrent stable, 12 concurrent still only 10 succeed (account-level rate window). |
 | `remoteImages` | `true` (default) / `false` | Inline `http(s)` images for vision models (safe size/MIME/timeout limits, private hosts blocked). |
 | `lane` | `orcaterm` / `ssl` / `cvm` / `lighthouse` | Default lane when the model id has no agent prefix. |
 | `maxPreSendWaitMs` | `1000–60000` | If the chosen lane must wait longer locally, rotate or return 429 instead of sleeping past the host timeout. |
@@ -70,12 +70,12 @@ Error codes and routing are documented in [ERROR-CODES.md](./ERROR-CODES.md).
 | 默认模型 | `TokenHub/deepseek-v4-flash` | `DEFAULT_MODEL` |
 | 单次输出上限 | `max_tokens` 最多 `8096`，超出夹紧不发上游 | `MAX_TOKENS_CAP` |
 | 有效上下文 | `200000` 字符（约 20 万字符），超出丢中间 | `CONTEXT_CHARS_LIMIT` |
-| 同车道最小间隔 | `6000` ms，即 `10` 次每分钟每车道（账号 + agent） | `MIN_REQUEST_INTERVAL_MS` |
+| 账号级最小间隔 | `6000` ms，即 `10` 次每分钟每账号（四条 agent 车道共享） | `MIN_REQUEST_INTERVAL_MS` |
 | 其他端点 | `https://lightai.cloud.tencent.com/assistant` | `BASE_V1` |
 | 其他端点 | `https://orcaterm.com` | `OAUTH_ORIGIN` |
 <!-- END GENERATED:upstream-table -->
 
-Lanes: `orcaterm` (default), `ssl`, `cvm`, `lighthouse`. Prefix a model with a lane, e.g. `ssl/TokenHub/glm-5.3`, to pin it; otherwise 429s rotate between healthy lanes. Each lane allows about 10 requests/minute. Rotation does not increase the shared quota. `TOKENHUB_AGENT_ROTATION=0` disables rotation; `TOKENHUB_MAX_CONCURRENCY` can raise concurrency from 1 to 2–4, but higher values may cause upstream resets.
+Lanes: `orcaterm` (default), `ssl`, `cvm`, `lighthouse`. Prefix a model with a lane, e.g. `ssl/TokenHub/glm-5.3`, to pin it. **The rate limit is account-level: 10 requests per rolling 60 seconds, shared by all lanes** (measured 2026-12-18: 12 concurrent across all four lanes still produced only 10 successes + 2×429). Lanes are for product-line pinning, not extra throughput, and 429s no longer rotate lanes. `TOKENHUB_MAX_CONCURRENCY` can raise concurrency from 1 to 8; `TOKENHUB_AGENT_ROTATION` is kept only for compatibility and has no effect on 429 handling.
 
 Upstream errors are carried in HTTP 200 bodies: `NEED_UIN_AND_SKEY`, `VERIFY_SKEY_UIN_FAILED`, and `10050000` mean sign-in problems; `429` means per-minute rate limit, while a monthly quota/balance exhaustion is terminal (no lane rotation). Chat POSTs are never blindly retried. `input.emphasisPrompt` is the only system-prompt slot; it is not duplicated into `input.input`. Conversation history is sent as a text transcript, and every request gets a fresh `conversationId` so the upstream does not stack its own copy of history. Upstream does not execute client tools and replies with `action:"review"`; the plugin does **not** bridge or fake tool calls, and always sends empty `tools`/`approvedTools`. The `X-OrcaTerm-Action` header is forwarded.
 
@@ -84,5 +84,7 @@ Known limits: `temperature`, `top_p`, `stop`, `seed`, `response_format`, `presen
 Optional environment variables use `TOKENHUB_*`; the old `ORCATERM_*` names still work: `TOKENHUB_AGENT` / `ORCATERM_AGENT`, `TOKENHUB_AGENT_ROTATION` / `ORCATERM_AGENT_ROTATION`, `TOKENHUB_MAX_CONCURRENCY` / `ORCATERM_MAX_CONCURRENCY`, `TOKENHUB_MIN_INTERVAL_MS` / `ORCATERM_MIN_INTERVAL_MS`, `TOKENHUB_HEAD_DEADLINE_MS` / `ORCATERM_HEAD_DEADLINE_MS` (also `TOKENHUB_HEAD_TIMEOUT_MS`), `TOKENHUB_FIRST_FRAME_DEADLINE_MS` / `ORCATERM_FIRST_FRAME_DEADLINE_MS`, `TOKENHUB_IDLE_MS` / `ORCATERM_IDLE_MS`, `TOKENHUB_CONTEXT_TOKENS` / `ORCATERM_CONTEXT_TOKENS`, `TOKENHUB_TRIM_CHARS` / `ORCATERM_TRIM_CHARS`, `TOKENHUB_TRANSPORT` / `ORCATERM_TRANSPORT`, `TOKENHUB_DIRECT_FETCH` / `ORCATERM_DIRECT_FETCH`, `TOKENHUB_STATE_DIR` / `ORCATERM_STATE_DIR`, `TOKENHUB_REFRESH_LEAD_MS` / `ORCATERM_REFRESH_LEAD_MS`, `TOKENHUB_LOGIN_MODE` / `ORCATERM_LOGIN_MODE`, `TOKENHUB_DEBUG_FILE` / `ORCATERM_DEBUG_FILE`, `TOKENHUB_LOGIN_DEBUG_FILE` / `ORCATERM_LOGIN_DEBUG_FILE`. Full details are in [SPEC.md](./SPEC.md).
 
 Development: `node scripts/check.mjs && node --test --test-force-exit`. After changing model or endpoint constants, run `node scripts/check.mjs --write` to refresh the generated tables.
+
+Real upstream limits can be re-measured with `TOKENHUB_AUTH_FILE=<plugin-auth.json> node scripts/loadtest.mjs --yes --max 30`. It prints only aggregate status/latency and refuses to run without `--yes`.
 
 MIT, see [LICENSE](./LICENSE). Changelog: [CHANGELOG.md](./CHANGELOG.md). Integration notes: [INTEGRATION.md](./INTEGRATION.md).
