@@ -184,6 +184,26 @@ test("setting：wire id + 思考开关跟模型表 + 工具清单全空", () => 
   assert.equal(thinking.user.setting.multimodal, false)
 })
 
+test("请求级思考开关：reasoning_effort=none 关闭；不支持的模型不会被打开", () => {
+  const off = toUpstreamBody(
+    { model: "glm", messages: [{ role: "user", content: "hi" }] },
+    { thinking: false },
+  )
+  assert.equal(off.user.setting.enableThinking, false)
+
+  const on = toUpstreamBody(
+    { model: "glm", messages: [{ role: "user", content: "hi" }] },
+    { thinking: true },
+  )
+  assert.equal(on.user.setting.enableThinking, true)
+
+  const plain = toUpstreamBody(
+    { model: "deepseek-v4-flash", messages: [{ role: "user", content: "hi" }] },
+    { thinking: true },
+  )
+  assert.equal(plain.user.setting.enableThinking, false, "不支持思考的模型不能被强行打开")
+})
+
 test("toInputFiles：data URI 与 http(s) 都收，按出现顺序命名", () => {
   const files = toInputFiles([
     {

@@ -46,7 +46,12 @@ function textOf(content) {
         if (typeof part === "string") return part
         if (!part || typeof part !== "object") return ""
         if (typeof part.text === "string") return part.text
-        if (part.type === "image_url" || part.type === "image" || part.type === "input_image") return "[image]"
+        if (part.type === "image_url" || part.type === "image" || part.type === "input_image") {
+          const url = imageUrlOf(part)
+          // 远端 URL 不在服务端拉取（避免 SSRF/超时）；至少显式告诉模型「有图但没取」，
+          // 不要只留一个 [image] 让模型猜。
+          return url && !url.startsWith("data:") ? "[remote image not fetched; send it as an inline data URI]" : "[image]"
+        }
         return ""
       })
       .filter(Boolean)
@@ -273,7 +278,8 @@ export function clampMaxTokens(value) {
  * OpenAI body → 上游 body。
  *
  * @param {any} body OpenAI 兼容请求体（`{ model, messages, ... }`）
- * @param {{ conversationId?: string, userId?: string }} options
+ * @param {{ conversationId?: string, userId?: string, thinking?: boolean }} options
+ *   `thinking` 是请求级覆盖（`reasoning_effort`）；只有模型本身支持思考时才生效。
  * @returns {{
  *   conversationId: string, user: object, input: object, stream: true, emphasisPrompt: string
  * }}
@@ -282,7 +288,7 @@ export function clampMaxTokens(value) {
  *   是因为腾讯这套接口对未知字段零容忍（额度接口多一个字段就回 `property xxx should not exist`），
  *   而 `JSON.stringify` 正是 loader 发给上游的那一步 —— 不可枚举就不会多发一份。
  */
-export function toUpstreamBody(body, { conversationId, userId } = {}) {
+export function toUpstreamBody(body, { conversationId, userId, thinking: thinkingOverride } = {}) {
   const rawMessages = Array.isArray(body?.messages) ? body.messages : []
   const { messages } = trimTranscript(rawMessages)
 
@@ -358,7 +364,8 @@ export function toUpstreamBody(body, { conversationId, userId } = {}) {
   const emphasisPrompt = systemText
 
   const modelId = canonicalModelId(body?.model ?? DEFAULT_MODEL)
-  const thinking = THINKING_BY_ID.get(modelId) ?? false
+  const baseThinking = THINKING_BY_ID.get(modelId) ?? false
+  const thinking = baseThinking && typeof thinkingOverride === "boolean" ? thinkingOverride : baseThinking
   // 模型不带视觉就主动丢图：glm-5.3 收到 files 会硬 400，hy3 收下但乱答（ref-dsh-proxy 实测）
   const usableFiles = supportsImages(modelId) ? files : []
 

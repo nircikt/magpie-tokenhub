@@ -36,10 +36,14 @@
 14. **`pluginOptions()` 路径错误**：从 `src/` 往上两级读到插件目录之外，改为一级。
 15. **全局 `uncaughtException` 移除**：不再吞掉宿主内其它 provider 的传输层异常；
     代理 env 剥离改为引用计数，并发 `directFetch` 不会互相恢复/剥离。
+16. **思考开关可请求级覆盖**：`reasoning_effort` / `reasoning.enabled` 折成上游的布尔
+    `enableThinking`；不支持的模型不会被强行打开。
+17. **远程图片不再静默消失**：`http(s)` 图片 URL 不拉取（避免 SSRF/超时），但提示词里
+    会留下明确的「远端图片未取」占位，README 写明只支持内联 data URI。
 
 ### 验证
 
-- `node --test --test-force-exit` → **317 通过 / 0 失败**
+- `node --test --test-force-exit` → **319 通过 / 0 失败**
 - `node scripts/check.mjs` → **98 通过 / 0 警告 / 0 失败**
 
 ## 1.0.3 — 2026-12-16

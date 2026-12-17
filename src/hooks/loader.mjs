@@ -388,6 +388,23 @@ function transcriptChars(messages) {
 // ── 请求构造 ─────────────────────────────────────────────────────────
 
 /**
+ * 客户端对思考的请求 → `enableThinking` 覆盖。
+ *
+ * 上游只有一个布尔开关，所以把 OpenAI 的 `reasoning_effort`（none/off 关，其余开）
+ * 和 `reasoning.enabled` 都折成布尔；没写就返回 undefined，交给模型表默认值。
+ */
+function thinkingOverrideOf(body) {
+  const raw = body?.reasoning_effort ?? body?.reasoning?.effort
+  if (raw !== undefined && raw !== null && String(raw).trim() !== "") {
+    const text = String(raw).trim().toLowerCase()
+    return !["none", "off", "0", "false", "disabled"].includes(text)
+  }
+  if (typeof body?.reasoning === "boolean") return body.reasoning
+  if (typeof body?.reasoning?.enabled === "boolean") return body.reasoning.enabled
+  return undefined
+}
+
+/**
  * OpenAI 请求体 → 归一后的请求体（夹紧 + 裁剪 + 模型归一）。
  *
  * 纯函数（不碰网络、不碰凭据），测试直接打这里。
@@ -430,6 +447,7 @@ export function prepareChat(args = {}) {
     pinned: Boolean(agent), // 用户显式写了 agent 前缀 → 不再自动轮转（尊重指定）
     body,
     dropped,
+    thinking: thinkingOverrideOf(body),
     stream: body.stream === true || body.stream === "true",
     includeUsage: body?.stream_options?.include_usage === true,
   }
@@ -440,6 +458,7 @@ function buildUpstream(prepared, conversationId, cred) {
   const upstream = toUpstreamBody(prepared.body, {
     conversationId,
     userId: String(cred?.identity ?? ""),
+    thinking: prepared.thinking,
   })
   const out = upstream && typeof upstream === "object" ? upstream : {}
 

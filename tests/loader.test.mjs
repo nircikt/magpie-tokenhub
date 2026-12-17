@@ -188,6 +188,13 @@ test("loader：max_tokens 夹紧到 8096（超了不发上游）", async () => {
   assert.equal(prepareChat({ max_completion_tokens: 128000 }).body.max_completion_tokens, 8096)
 })
 
+test("prepareChat：reasoning_effort 折成 thinking 覆盖", () => {
+  assert.equal(prepareChat({ reasoning_effort: "none" }).thinking, false)
+  assert.equal(prepareChat({ reasoning_effort: "high" }).thinking, true)
+  assert.equal(prepareChat({ reasoning: { enabled: false } }).thinking, false)
+  assert.equal(prepareChat({}).thinking, undefined)
+})
+
 test("loader：超 20 万字符先裁最老轮次，最后一条永远保留", async () => {
   const big = "a".repeat(20_000)
   const messages = [
