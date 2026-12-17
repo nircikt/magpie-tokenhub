@@ -164,3 +164,23 @@ test("csrfCode：djb2 低 31 位（十进制字符串）", () => {
   assert.match(csrfCode("AbCdEf123456"), /^\d+$/)
   assert.equal(csrfCode("abc"), csrfCode("abc"))
 })
+
+test("usage：运行配置窗格展示 sessionMode / 并发 / 车道 / 远程图片", async () => {
+  const hook = usageHook({
+    sessionMode: "fresh",
+    maxConcurrency: 2,
+    lane: "ssl",
+    remoteImages: false,
+    fetchImpl: async () => {
+      throw new Error("offline")
+    },
+  })
+  const out = await hook(async () => null)
+  const config = out.windows.find((w) => w.name === "运行配置")
+  assert.ok(config, "必须有运行配置窗格")
+  assert.match(config.display, /fresh/)
+  assert.match(config.display, /并发 2/)
+  assert.match(config.display, /ssl/)
+  assert.match(config.display, /远程图片 off/)
+  assert.equal(config.aside, true)
+})

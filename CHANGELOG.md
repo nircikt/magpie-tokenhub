@@ -27,10 +27,12 @@
 9. **宿主契约门**：新增 `scripts/check-host.mjs`，校验 `magpie --version` 与
    `plugin options` / `model api` / `gateway-key concurrency` 等 CLI 面；无 magpie 时自动跳过。
 10. **CI**：发布门 + 宿主契约门加入 Node 22/24 × Windows/Linux 矩阵。
+11. **运行配置窗格**：额度卡片多一个只读 `aside` 窗口，显示 sessionMode / 并发 / 车道 /
+    远程图片开关，便于用户确认当前运行配置。
 
 ### 验证
 
-- `node --test --test-force-exit` → **325 通过 / 0 失败**
+- `node --test --test-force-exit` → **326 通过 / 0 失败**
 - `node scripts/check.mjs` → **98 通过 / 0 警告 / 0 失败**
 - `node scripts/verify-release.mjs` → **7/7**
 - `node scripts/check-host.mjs` → 通过（magpie 0.1.6649）

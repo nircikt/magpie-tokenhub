@@ -107,6 +107,6 @@ export function authHooks(input, options = {}) {
     options: pluginOptions(),
     refresh: refreshHook(),
     loader: loaderHook(input, { ...options, ...opts }),
-    usage: usageHook(),
+    usage: usageHook(opts),
   }
 }

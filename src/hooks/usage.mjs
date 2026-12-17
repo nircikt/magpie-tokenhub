@@ -235,6 +235,25 @@ function fallbackUsage() {
   }
 }
 
+/** 只读诊断窗格：让用户看见当前运行时开关，不参与限流路由。 */
+function configWindow(options = {}) {
+  if (!options || typeof options !== "object") return null
+  const bits = []
+  if (options.sessionMode) bits.push(`会话 ${options.sessionMode}`)
+  if (options.maxConcurrency) bits.push(`并发 ${options.maxConcurrency}`)
+  if (options.lane) bits.push(`默认车道 ${options.lane}`)
+  if (options.remoteImages === false) bits.push("远程图片 off")
+  else if (options.remoteImages === true) bits.push("远程图片 on")
+  if (!bits.length) return null
+  return { name: "运行配置", display: bits.join(" · "), aside: true }
+}
+
+function withConfig(base, options) {
+  const extra = configWindow(options)
+  if (!extra) return base
+  return { ...base, windows: [...(Array.isArray(base?.windows) ? base.windows : []), extra] }
+}
+
 /** 真实额度：DescribeUserBillingStatus 的 hunyuan_ai 窗口（次数） */
 async function queryUsage(input, fetchImpl) {
   const cred = credentialOf(await resolveAuth(input))
@@ -267,9 +286,9 @@ export function usageHook(options = {}) {
   const fetchImpl = typeof options.fetchImpl === "function" ? options.fetchImpl : httpFetch
   return async (input) => {
     try {
-      return (await queryUsage(input, fetchImpl)) ?? fallbackUsage()
+      return withConfig((await queryUsage(input, fetchImpl)) ?? fallbackUsage(), options)
     } catch {
-      return fallbackUsage()
+      return withConfig(fallbackUsage(), options)
     }
   }
 }
