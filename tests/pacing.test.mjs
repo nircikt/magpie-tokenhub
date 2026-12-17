@@ -39,6 +39,19 @@ test("默认参数：回令牌间隔 = MIN_REQUEST_INTERVAL_MS，桶容量 = 一
   assert.ok(Math.abs(MIN_REQUEST_INTERVAL_MS - 6000) < 1, "默认间隔应仍是 6000ms")
 })
 
+test("penalize(7s) 后只等 Retry-After，不被旧滚动窗口拖成 53s", async () => {
+  const c = fakeClock()
+  const p = createPacer({ now: c.now, sleep: c.sleep })
+  for (let i = 0; i < 10; i++) await p.wait("k")
+  p.penalize("k", 7000)
+  c.advance(7000)
+
+  const before = c.time
+  await p.wait("k")
+  assert.equal(c.time - before, 0, "冷却结束后应当立刻放行（窗口已翻篇）")
+  assert.equal(c.totalSlept(), 0)
+})
+
 test("第 11 次必须等满滚动窗口（上游是 10 次/滚动 60s，不是 10+回填）", async () => {
   const c = fakeClock()
   const p = createPacer({ now: c.now, sleep: c.sleep })

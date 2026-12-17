@@ -65,20 +65,16 @@ POST https://lightai.cloud.tencent.com/assistant/chat?name=orcaterm&mode=0&csrfC
 X-OrcaTerm-Action: ask | review | done
 ```
 
-### 1.5 工具桥接映射表 —— 来自 `bridge`
+### 1.5 工具边界（1.0.4 起：没有工具桥）
 
-上游只认自己的原生工具名，注册不了自定义 function。三档：`off` / `safe`（默认）/ `all`。
+上游不执行客户端注册的 function，只回自己的 `action:"review"` 信封；这些原生工具作用于
+OrcaTerm 连接的远端主机，语义不等于调用方本机。把两套工具硬映射会制造「以为改了本地文件、
+实际动了远端机器」的破坏性事故。
 
-| 客户端工具 | 上游原生工具 | 档位 |
-|---|---|---|
-| `Bash` | `execute_command` | safe |
-| `WebFetch` | `fetch` | safe |
-| `Read` | `remote_read` | all |
-| `Write` | `remote_write` | all |
-| `Grep` | `remote_grep` | all |
-
-`all` 要谨慎：上游这些工具作用于 **OrcaTerm 连接的远端主机**，不等于调用方本地文件系统。
-另需 `X-OrcaTerm-Unsupported-Tools` 如实列出上游没有的工具名。
+所以 1.0.4 删除了全部工具桥（`TOOLS_BRIDGE` / `bridgePlan` / `toolPrompt` /
+`X-OrcaTerm-Bridge` / `X-OrcaTerm-Unsupported-Tools`）。`user.setting.tools`、
+`approvedTools`、`approvedMCPTools` 恒为空；模型返回 `review` 信封时只转成一段可读说明。
+provider 的 `capabilities.toolcall` / `tool_call` 恒为 `false`。
 
 ### 1.6 上下文裁剪的具体数值 —— 来自 `dsh`
 
@@ -136,13 +132,12 @@ lighthouse 四条线在协议上同构，唯一区别是 URL query 上的 `name=
 ## 3. 相对上一版 SPEC 的差异（实现必须遵守）
 
 1. `CHAT_URL` 追加 `&csrfCode=&sseresume=true`。
-2. `toUpstreamBody` 增加返回 `emphasisPrompt`（system + 工具清单），system 不再只拼 `input.input`。
+2. `toUpstreamBody` 返回 `emphasisPrompt`，system **只**进这个槽位；不再重复拼进 `input.input`。
 3. 凭据支持双链路：`{ kind: "oauth", accessToken }` 与 `{ kind: "cookie", uin, skey }`，
    loader 按 `kind` 决定 `Authorization: Bearer` 还是 `Cookie:`。
-4. 响应头透出 `X-OrcaTerm-Action`、`X-OrcaTerm-Bridge`、`X-OrcaTerm-Unsupported-Tools`。
+4. 响应头只透出 `X-OrcaTerm-Action`（工具桥相关头已删除）。
 5. 裁剪：200k → 100k，keep 8，返回统计。
 6. 429 必带 `Retry-After`。
-7. 工具桥三档 `off/safe/all`，默认 `safe`，用 `TOKENHUB_TOOLS_BRIDGE` 控制
-   （旧名 `ORCATERM_TOOLS_BRIDGE` 仍生效：`TOKENHUB_*` 优先、`ORCATERM_*` 回退）。
+7. 不提供工具桥，也不读取 `TOKENHUB_TOOLS_BRIDGE` / `ORCATERM_TOOLS_BRIDGE`。
 8. 统一反代（magpie-tokenhub）把 provider id 定为 `tokenhub`，并把四条产品线收进同一 provider：
    模型 id 允许 `<agent>/<wire id>` 前缀，429 换道按 §1.8 执行。

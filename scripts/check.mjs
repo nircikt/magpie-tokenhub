@@ -832,8 +832,8 @@ if (readme !== null) {
     { test: /OAuthIssueAccessToken/.test(readme), name: "README 提到换取方式 OAuthIssueAccessToken" },
     { test: /仅\s*OrcaTerm|只有\s*OrcaTerm/.test(readme), name: "README 写明新链路权限面仅 OrcaTerm" },
     { test: /权限面/.test(readme) && /有效期/.test(readme), name: "README 有凭据对比表（有效期 / 权限面两列）" },
-    { test: /X-OrcaTerm-Action/.test(readme) && /X-OrcaTerm-Bridge/.test(readme) && /X-OrcaTerm-Unsupported-Tools/.test(readme),
-      name: "README 的响应头小节覆盖三个 X-OrcaTerm-* 头" },
+    { test: /X-OrcaTerm-Action/.test(readme) && !/X-OrcaTerm-Bridge|X-OrcaTerm-Unsupported-Tools/.test(readme),
+      name: "README 只承诺 X-OrcaTerm-Action（工具桥头已删除）" },
     { test: /隐私/.test(readme), name: "README 有隐私说明" },
     { test: /emphasisPrompt/.test(readme), name: "README 提到 emphasisPrompt 是未公开字段" },
     { test: /action"?\s*:\s*"?review|action:"review"|review/.test(readme), name: "README 写明上游不执行工具、只发 review" },
@@ -1029,7 +1029,6 @@ console.log(`\n  通过 ${passes.length} · 警告 ${warns.length} · 失败 ${f
 console.log("  它看不到的：")
 console.log("    真上游连通性 —— 只有真凭据打一次才能确认 NEED_UIN_AND_SKEY 没变")
 console.log("    429 真实命中 —— 6000ms 间隔是推算值，实测需要打出限流")
-console.log("    工具桥 all 档 —— 作用于远端主机，不是本机文件系统，别拿本地路径试")
 console.log("    SSE 半包 / \\r 行尾 —— 属于 tests/ 的单元测试，不是这里的事\n")
 
 process.exit(fails.length > 0 ? 1 : 0)

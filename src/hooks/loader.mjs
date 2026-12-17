@@ -61,7 +61,6 @@ import {
   DEFAULT_MODEL,
   MAX_TOKENS_CAP,
   MIN_REQUEST_INTERVAL_MS,
-  TOOLS_BRIDGE,
   canonicalModelId,
   chatUrlFor,
   newConversationId,
@@ -69,7 +68,16 @@ import {
 } from "../context.mjs"
 import { toUpstreamBody, trimTranscript } from "../body.mjs"
 import { collectCompletion, translateSse } from "../wire.mjs"
-import { classifyUpstream, isAuthCode, isAuthFailure, isRateLimit, redactUrl, toOpenAiError } from "../errors.mjs"
+import {
+  classifyUpstream,
+  isAuthCode,
+  isAuthFailure,
+  isLoginPage,
+  isQuotaExhausted,
+  isRateLimit,
+  redactUrl,
+  toOpenAiError,
+} from "../errors.mjs"
 import { createPacer } from "../pacing.mjs"
 import { httpFetch } from "../net.mjs"
 import { csrfCode } from "../login/cookie.mjs"
@@ -82,6 +90,15 @@ const USER_AGENT =
 
 /** 429 冷却兜底：上游权威 Retry-After 优先；拿不到才罚 60 秒（= 上游一分钟窗口） */
 const PENALTY_MS = 60_000
+
+/**
+ * 发送前最多允许本地等多久。
+ *
+ * 宿主对一次请求的耐心约 17 秒；如果某条车道的滚动窗口还要等 30–60 秒，
+ * 在本地 `pacer.wait` 里睡过去只会让宿主先超时。超过这个预算直接换道，
+ * 全部道都超预算时立刻回 429 + Retry-After，让宿主/用户决定何时重试。
+ */
+const MAX_PRE_SEND_WAIT_MS = 12_000
 
 /**
  * 从 HTTP 响应头 / 429 错误体里取上游权威的 Retry-After（秒）。
@@ -124,9 +141,6 @@ const SIGN_IN_HEADER = "X-Magpie-Sign-In"
 const SIGN_IN_HINT =
   "尚未登录腾讯云 TokenHub（lightai 共用后端）。推荐用「微信扫码登录」（ot_session,权限面只有产品自身）；" +
   "也可以粘贴控制台 cookie（uin=…; skey=…，权限面是整个腾讯云控制台）。"
-
-/** 上游会话表上限：登录/会话多了不能无限涨 */
-const SESSION_CAP = 64
 
 // ── 小工具 ───────────────────────────────────────────────────────────
 
@@ -371,59 +385,6 @@ function transcriptChars(messages) {
   return total
 }
 
-// ── 工具桥（三档，默认 safe）──────────────────────────────────────────
-
-/**
- * 客户端工具 → 上游原生工具（表在 context.mjs，改范围去那里改）。
- *
- * ⚠ 上游**不执行**客户端声明的 function call，只认自己那套原生工具名
- *   （SPEC §3：工具执行降级成文本，工具由客户端在本机跑）。所以这里做的是
- *   「告诉模型上游有哪些原生工具，由客户端负责把原生工具信封翻译回本地执行」。
- *
- * ⚠ `all` 档默认关闭的原因：上游这些工具作用于 **OrcaTerm 连接的远端主机**，
- *   不等于调用方本地文件系统。把 Read/Write/Grep 桥过去，模型会以为自己在改本地文件，
- *   实际动的是远端机器 —— 这种"差一个语义"的破坏性操作不该是默认值。
- */
-const TOOL_BRIDGE = TOOLS_BRIDGE ?? {}
-
-/** `ORCATERM_TOOLS_BRIDGE`：off / safe（默认）/ all */
-export function bridgeLevel(raw = envAny("TOOLS_BRIDGE")) {
-  const text = String(raw ?? "").trim().toLowerCase()
-  if (text === "all") return "all"
-  if (text === "off" || text === "0" || text === "false" || text === "none") return "off"
-  return "safe"
-}
-
-/** 工具清单 → 桥接计划（每条都给出来源，客户端靠它回译）*/
-function buildToolPrompt(mapped) {
-  if (!mapped.length) return ""
-  return [
-    "以下是本次会话可用的上游原生工具（它们作用于 OrcaTerm 连接的远端主机，不是调用方本机）：",
-    ...mapped.map((m) => `- ${m.to}：对应调用方的 ${m.from} 工具`),
-    "需要执行时请按上游原生工具信封调用，不要输出 OpenAI function call。",
-  ].join("\n")
-}
-
-/**
- * @param {any} tools OpenAI `tools[]`
- * @param {string} [level]
- * @returns {{ level: string, mapped: Array<{from: string, to: string}>, unsupported: string[], toolPrompt: string }}
- */
-export function bridgePlan(tools, level = bridgeLevel()) {
-  const names = (Array.isArray(tools) ? tools : [])
-    .map((tool) => String(tool?.function?.name ?? tool?.name ?? "").trim())
-    .filter(Boolean)
-  const map = level === "off" ? {} : (TOOL_BRIDGE[level] ?? {})
-  const mapped = []
-  const unsupported = []
-  for (const name of names) {
-    const target = map[name]
-    if (target) mapped.push({ from: name, to: target })
-    else unsupported.push(name)
-  }
-  return { level, mapped, unsupported, toolPrompt: buildToolPrompt(mapped) }
-}
-
 // ── 请求构造 ─────────────────────────────────────────────────────────
 
 /**
@@ -461,7 +422,6 @@ export function prepareChat(args = {}) {
     }
   }
 
-  const bridge = bridgePlan(body.tools)
   return {
     model,
     // 本次请求首选的 agent：显式前缀优先，没写就用默认（DEFAULT_AGENT）。
@@ -470,40 +430,16 @@ export function prepareChat(args = {}) {
     pinned: Boolean(agent), // 用户显式写了 agent 前缀 → 不再自动轮转（尊重指定）
     body,
     dropped,
-    bridge,
     stream: body.stream === true || body.stream === "true",
     includeUsage: body?.stream_options?.include_usage === true,
   }
 }
 
-/**
- * 账号 + agent → 上游会话。
- *
- * conversationId 必须形如 `cid-<uuid>-<agent>`（SPEC 1.1），所以会话表要**按 agent 分格**：
- * 同一个 magpie 会话在轮转换道之后，两条产品线各自有各自的 cid，不能串。
- */
-function sessionFor(sessions, key, sessionId, agent) {
-  const mapKey = `${key}:${String(sessionId ?? "").trim() || "default"}:${agent || DEFAULT_AGENT}`
-  let session = sessions.get(mapKey)
-  if (!session) {
-    // 表满时淘汰**最旧的一条**（Map 保序）：旧版 clear() 会让所有进行中的对话同时换新
-    // conversationId，上游上下文被静默重置（红队 rt-auth P2-8）。
-    if (sessions.size >= SESSION_CAP) {
-      const oldest = sessions.keys().next()
-      if (!oldest.done) sessions.delete(oldest.value)
-    }
-    session = { conversationId: newConversationId(agent) }
-    sessions.set(mapKey, session)
-  }
-  return session
-}
-
 /** 归一请求体 → 上游请求体（system 走 emphasisPrompt，见 INTEGRATION §1.2）*/
-function buildUpstream(prepared, session, cred) {
+function buildUpstream(prepared, conversationId, cred) {
   const upstream = toUpstreamBody(prepared.body, {
-    conversationId: session.conversationId,
+    conversationId,
     userId: String(cred?.identity ?? ""),
-    toolPrompt: prepared.bridge.toolPrompt,
   })
   const out = upstream && typeof upstream === "object" ? upstream : {}
 
@@ -651,6 +587,8 @@ export function failureResponse(text, hint = {}) {
   // HTTP 状态码 429 是**权威信号**：正文里出现 TOKEN_EXPIRED 之类字样也不能翻成 401
   // （那会把还能用的号标成「要重登」，正是分流表反复强调要避免的方向 —— 红队 rt-stream D12）。
   const limited = Number(httpStatus) === 429 || safeCall(() => isRateLimit(payload), false) === true
+  // 账号额度/余额耗尽：终局 429，但**不轮换、不罚车道**（换 agent 不会恢复月度额度）。
+  const quota = safeCall(() => isQuotaExhausted(payload), false) === true
   const authFailed = !limited && (
     safeCall(() => isAuthCode(payload), false) === true ||
     safeCall(() => isAuthFailure(payload), false) === true
@@ -662,6 +600,15 @@ export function failureResponse(text, hint = {}) {
       code: "sign_in_expired",
       type: "authentication_error",
       signIn: "expired",
+    })
+  }
+
+  if (quota) {
+    return errorResponse(429, messageOf(info, text) || "TokenHub: 账号额度或余额已用完。", {
+      code: "quota_exhausted",
+      type: "quota_exhausted",
+      // 月度池不会在分钟级恢复；给一个保守的重试窗口，避免宿主高频重试。
+      retryAfterSec: 3600,
     })
   }
 
@@ -761,7 +708,7 @@ function earlyFailureOf(head) {
   const payload = isJson ? (safeCall(() => JSON.parse(unwrapped), null) ?? unwrapped) : unwrapped
   const cls = safeCall(() => classifyUpstream(payload), null)
   if (!cls || (cls.status !== 429 && cls.status !== 401)) return null
-  return { status: cls.status, text: unwrapped, message: cls.message }
+  return { status: cls.status, text: unwrapped, message: cls.message, code: cls.code, type: cls.type }
 }
 
 /**
@@ -961,10 +908,8 @@ function hasVisibleContent(completion) {
   return content.trim() !== "" || reasoning.trim() !== "" || toolCalls.length > 0
 }
 
-function bridgeHeaders(bridge, action) {
+function actionHeaders(action) {
   const headers = {}
-  if (bridge?.level) headers["x-orcaterm-bridge"] = bridge.level
-  if (bridge?.unsupported?.length) headers["x-orcaterm-unsupported-tools"] = bridge.unsupported.join(",")
   if (action) headers["x-orcaterm-action"] = action
   return headers
 }
@@ -1258,8 +1203,9 @@ function earliestCooldownSec(state, cred, lanes = AGENTS) {
  */
 async function sendOnce(body, cred, prepared, state, agent) {
   const lane = laneKeyOf(cred.key, agent)
-  const session = sessionFor(state.sessions, cred.key, body.sessionID ?? body.session_id, agent)
-  const upstream = buildUpstream(prepared, session, cred)
+  // 每次请求一个新 cid：历史已经完整写进 transcript，复用 cid 只会让上游再叠一份
+  // 服务端历史（`sseresume=true`），第 2 轮起上下文会重复。见 context.mjs 的说明。
+  const upstream = buildUpstream(prepared, newConversationId(agent), cred)
 
   const headers = {
     accept: "text/event-stream",
@@ -1281,6 +1227,17 @@ async function sendOnce(body, cred, prepared, state, agent) {
   // ⚠ wait 必须可取消：冷却中的道会让请求睡很久，客户端 abort 后还占着车道就是白占一分钟
   //   （红队 rt-auth P1-3 实测 abort 后仍 60002ms 才返回）。
   if (state.minIntervalMs > 0) {
+    // 先查这条道还要等多久：超过宿主耐心就不要在本地睡，交给轮换/终局 429。
+    const waitMs = Number(safeCall(() => state.pacer.eligibleIn(lane), 0))
+    if (Number.isFinite(waitMs) && waitMs > MAX_PRE_SEND_WAIT_MS) {
+      return {
+        [ROTATE]: true,
+        deferred: true,
+        httpStatus: 429,
+        retryAfterSec: Math.ceil(waitMs / 1000),
+        message: `TokenHub: 这条车道还要等 ${Math.ceil(waitMs / 1000)} 秒才可用。`,
+      }
+    }
     try {
       await state.pacer.wait(lane, { signal: state.signal ?? body.signal })
     } catch (err) {
@@ -1427,19 +1384,26 @@ async function sendOnce(body, cred, prepared, state, agent) {
           "content-type": "text/event-stream; charset=utf-8",
           "cache-control": "no-cache",
           connection: "keep-alive",
-          ...bridgeHeaders(prepared.bridge, payload.action ? String(payload.action).toLowerCase() : actionOf(text)),
+          ...actionHeaders(payload.action ? String(payload.action).toLowerCase() : actionOf(text)),
         }
         return new Response(completionToSse(payload, { model: prepared.model, includeUsage: prepared.includeUsage }), {
           status: 200,
           headers,
         })
       }
-      return jsonResponse(200, payload, bridgeHeaders(prepared.bridge, actionOf(text)))
+      return jsonResponse(200, payload, actionHeaders(actionOf(text)))
     }
     // HTTP 200 + body code:429 —— 上游「打满 10 次/分」的唯一信号（假绿信封）。
     // 这里必须在 failureResponse 之前判：换了 agent 立刻能再打，比罚 60 秒快得多。
     // ⚠ isRateLimit 吃的是**上游原始 payload/文本**（它内部自己 normalize），
     //   不要先 classifyUpstream 再判 —— 归一后的错误对象里没有 code/httpStatus 字段。
+    if (safeCall(() => isQuotaExhausted(payload ?? text), false)) {
+      return errorResponse(429, "TokenHub: 账号额度或余额已用完（本月 hunyuan_ai 额度为账号级单池）。", {
+        code: "quota_exhausted",
+        type: "quota_exhausted",
+        retryAfterSec: 3600,
+      })
+    }
     if (safeCall(() => isRateLimit(payload ?? text), false)) {
       await penalizeLane(state, cred, agent, retryAfterSecOf(res, text))
       return {
@@ -1455,6 +1419,15 @@ async function sendOnce(body, cred, prepared, state, agent) {
 
   if (kind === "html") {
     const text = await drainText(peeked)
+    // 登录页 = cookie 链路的 skey 失效。必须回到 401 + X-Magpie-Sign-In: expired，
+    // 否则卡片只显示「非 SSE 响应」，用户不知道要重新登录。
+    if (isLoginPage(text)) {
+      return errorResponse(401, "TokenHub: 上游返回了登录页，登录态已失效，请重新登录。", {
+        code: "sign_in_expired",
+        type: "authentication_error",
+        signIn: "expired",
+      })
+    }
     return failureResponse(text, {
       httpStatus: 0,
       onRateLimit,
@@ -1471,6 +1444,13 @@ async function sendOnce(body, cred, prepared, state, agent) {
   // 流式响应一旦开写，错误只能以「断流」出现：magpie 看不到 429 就不会换道、
   // 看不到 401 就不会提示重登 —— 同一份上游响应在流式/非流式下分流不一致。
   const early = peeked.head.length <= 4096 ? earlyFailureOf(peeked.head) : null
+  if (early?.code === "quota_exhausted") {
+    return errorResponse(429, early.message, {
+      code: "quota_exhausted",
+      type: "quota_exhausted",
+      retryAfterSec: 3600,
+    })
+  }
   if (early?.status === 429) {
     await penalizeLane(state, cred, agent, retryAfterSecOf(res, early.text))
     return {
@@ -1491,7 +1471,7 @@ async function sendOnce(body, cred, prepared, state, agent) {
 
   const headerAction = String(res.headers?.get?.("x-orcaterm-action") ?? "").trim().toLowerCase()
   const action = /^(ask|review|done)$/.test(headerAction) ? headerAction : actionOf(peeked.head)
-  const extra = bridgeHeaders(prepared.bridge, action)
+  const extra = actionHeaders(action)
 
   // wire 的 onAction 是从「上游响应对象的 headers」上读的（见 wire.notifyAction），
   // 所以这里把「偷看过的字节流 + 意图头」重新包成一个 Response 交给它。
@@ -1533,14 +1513,23 @@ async function sendOnce(body, cred, prepared, state, agent) {
     if (Number.isFinite(status) && status !== 502 && status >= 400 && status <= 599) {
       const signIn = err?.signIn === "expired" ? "expired" : undefined
       const status429 = status === 429
+      // 额度耗尽：终局，不轮换（换 agent 不会恢复月度额度）。
+      if (err?.type === "quota_exhausted" || err?.code === "quota_exhausted") {
+        return errorResponse(429, String(err?.message ?? err), {
+          code: "quota_exhausted",
+          type: "quota_exhausted",
+          retryAfterSec: 3600,
+        })
+      }
       // 非流式聚合阶段的 429：此刻**还没往客户端写任何字节**，所以仍然可以换道
       if (status429) {
-        await penalizeLane(state, cred, agent, retryAfterSecOf(res, text))
+        const retryAfterSec = retryAfterSecOf(res, String(err?.message ?? err))
+        await penalizeLane(state, cred, agent, retryAfterSec)
         return {
           [ROTATE]: true,
           text: String(err?.message ?? err),
           httpStatus: 429,
-          retryAfterSec: retryAfterSecOf(res, ""),
+          retryAfterSec,
           message: String(err?.message ?? err),
         }
       }
@@ -1561,7 +1550,7 @@ async function sendOnce(body, cred, prepared, state, agent) {
 
   const completionAction =
     typeof completion?.action === "string" ? String(completion.action).toLowerCase() : action
-  return jsonResponse(200, completion, bridgeHeaders(prepared.bridge, completionAction))
+  return jsonResponse(200, completion, actionHeaders(completionAction))
 }
 
 /**
@@ -1595,7 +1584,6 @@ export function loaderHook(input = {}, options = {}) {
   const state = {
     minIntervalMs,
     pacer: createPacer({ minIntervalMs, penaltyMs: PENALTY_MS }),
-    sessions: new Map(),
   }
 
   return async (getAuth) => {
@@ -1650,4 +1638,4 @@ export function loaderHook(input = {}, options = {}) {
 }
 
 // 供测试引用（不是钩子）
-export const _internal = { TOOL_BRIDGE, PENALTY_MS, UPSTREAM_ORIGIN, SESSION_CAP }
+export const _internal = { PENALTY_MS, UPSTREAM_ORIGIN }

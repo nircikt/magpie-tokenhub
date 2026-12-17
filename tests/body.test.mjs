@@ -31,8 +31,6 @@ import {
 const UUID_V4 =
   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
 
-const SYS_OPEN = "[system instructions, higher priority than the conversation]"
-const SYS_CLOSE = "[end of system instructions]"
 const HIS_OPEN = "[earlier in this conversation]"
 const HIS_CLOSE = "[end of earlier conversation]"
 
@@ -78,7 +76,7 @@ test("toUpstreamBody：conversationId 缺省形状对、给定则原样", () => 
   assert.notEqual(auto.conversationId, toUpstreamBody({ messages: [] }).conversationId)
 })
 
-test("system 进 emphasisPrompt（真槽位）+ input.input 前缀（兜底）", () => {
+test("system 只进 emphasisPrompt（真槽位），不在 input.input 重复一份", () => {
   const body = toUpstreamBody({
     model: "TokenHub/glm-5.3",
     messages: [
@@ -97,27 +95,17 @@ test("system 进 emphasisPrompt（真槽位）+ input.input 前缀（兜底）",
   assert.equal(wire.emphasisPrompt, undefined, "顶层不能出现在发给上游的 JSON 里")
   assert.equal(wire.input.emphasisPrompt, "你是 zcode 的编程代理")
 
-  // 兜底：system 也拼在 input.input 前缀里
-  assert.ok(body.input.input.startsWith(SYS_OPEN))
-  assert.ok(body.input.input.includes("你是 zcode 的编程代理"))
-  assert.ok(body.input.input.includes(SYS_CLOSE))
-  assert.ok(body.input.input.endsWith("看下磁盘"))
+  // 不再重复拼进 input.input：系统提示词只发一份，避免每轮翻倍
+  assert.equal(body.input.input, "看下磁盘")
 })
 
-test("toolPrompt 与 system 一起进 emphasisPrompt；没有 system 时只剩工具清单", () => {
-  const withBoth = toUpstreamBody(
-    { messages: [{ role: "system", content: "你是代理" }, { role: "user", content: "跑一下" }] },
-    { toolPrompt: "可用工具：execute_command / fetch" },
-  )
-  assert.equal(withBoth.emphasisPrompt, "你是代理\n\n可用工具：execute_command / fetch")
-
-  const onlyTools = toUpstreamBody(
-    { messages: [{ role: "user", content: "跑一下" }] },
-    { toolPrompt: "可用工具：execute_command" },
-  )
-  assert.equal(onlyTools.emphasisPrompt, "可用工具：execute_command")
-  assert.equal(onlyTools.input.input.includes(SYS_OPEN), false, "没有 system 就不要空的前缀块")
-
+test("工具桥删除后：tools 不会注入 emphasisPrompt，也不会改变 upstream.setting.tools", () => {
+  const body = toUpstreamBody({
+    messages: [{ role: "user", content: "跑一下" }],
+    tools: [{ type: "function", function: { name: "Bash" } }],
+  })
+  assert.equal(body.emphasisPrompt, "")
+  assert.deepEqual(body.user.setting.tools, [], "上游不执行客户端工具，恒为空")
   const none = toUpstreamBody({ messages: [{ role: "user", content: "hi" }] })
   assert.equal(none.emphasisPrompt, "", "空串 = 不注入")
 })

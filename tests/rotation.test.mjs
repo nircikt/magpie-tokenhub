@@ -90,7 +90,6 @@ function agentOfUrl(url) {
 afterEach(() => {
   __setHttpFetchForTest(null)
   delete process.env.TOKENHUB_AGENT_ROTATION
-  delete process.env.TOKENHUB_TOOLS_BRIDGE
 })
 
 // ── 1. agent 维度：前缀解析 ────────────────────────────────────────────

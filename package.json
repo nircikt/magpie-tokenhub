@@ -1,6 +1,6 @@
 {
   "name": "magpie-tokenhub",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "description": "Tencent Cloud TokenHub (lightai shared backend) reverse-proxy provider for magpie: 4 product-line agents (orcaterm/ssl/cvm/lighthouse) with per-agent rate-limit lane rotation, 9 models with public rate multipliers, WeChat QR + console cookie sign-in, SSE translation, 200-envelope error normalization, hunyuan_ai quota",
   "type": "module",
   "main": "./index.mjs",

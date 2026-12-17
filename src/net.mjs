@@ -39,49 +39,22 @@ function envAny(name) {
   return process.env[`ORCATERM_${name}`]
 }
 
+/**
+ * 代理环境变量的引用计数。
+ *
+ * ⚠ 不再安装 `process.on("uncaughtException")`：插件宿主是所有 provider 共享的进程，
+ *   全局吞异常会掩盖别的插件的真 bug，且插件卸载后监听器仍然存在。
+ *   传输层重置由 loader 的最外层 try/catch 收口（499/502），这是请求级的。
+ *
+ * 并发 directFetch 时必须等最后一个请求结束再恢复 env，否则 A 恢复后 B 还在发，
+ * 代理又被打开（正是想避免的 ECONNRESET）。
+ */
 /** @type {Record<string, string | undefined> | null} */
 let saved = null
-
-// ── 进程级传输兜底（0.4.14）──────────────────────────────────────────────
-//
-// Bun 1.4.x 的 node:http 兼容层在 socket 于请求/响应之间断开时，会把
-// `socket hang up`（ECONNRESET）作为**未捕获异常**抛出来（栈落在
-// node:_http_client 的 destroyRequestOnSocketNT）。插件宿主是**所有 provider
-// 共享**的同一个进程：任何一处未捕获的传输层错误都会让宿主 exit status 1，
-// 界面上所有 provider 一起显示 "the plugin host quit: exit status 1"。
-//
-// 代理抽风 / 机场限速 / 上游 RST 都是常态，不该升级成宿主崩溃。
-// 这里只吞「传输层重置」这一类；其它异常摘掉本监听再抛，保持默认崩溃语义，
-// 不掩盖真 bug。globalThis 去重：宿主可能重复加载模块，只装一次。
-const TRANSPORT_GUARD_KEY = Symbol.for("magpie-tokenhub.transport-reset-guard")
-function installTransportResetGuard() {
-  if (globalThis[TRANSPORT_GUARD_KEY]) return
-  globalThis[TRANSPORT_GUARD_KEY] = true
-  let lastLogAt = 0
-  const handler = (err) => {
-    const code = String(err?.code ?? "")
-    const message = String(err?.message ?? err ?? "")
-    if (code === "ECONNRESET" || /socket hang up/i.test(message)) {
-      const now = Date.now()
-      if (now - lastLogAt > 60_000) {
-        lastLogAt = now
-        try {
-          console.warn(`[tokenhub/net] 吞掉一次未捕获的传输层重置（${code || message}）；插件宿主不退出`)
-        } catch {
-          /* 日志失败不影响 */
-        }
-      }
-      return
-    }
-    process.removeListener("uncaughtException", handler)
-    throw err
-  }
-  process.on("uncaughtException", handler)
-}
-installTransportResetGuard()
+let stripDepth = 0
 
 export function stripProxyEnv() {
-  if (saved) return
+  if (stripDepth++ > 0) return
   saved = {}
   for (const k of PROXY_KEYS) {
     saved[k] = process.env[k]
@@ -90,6 +63,8 @@ export function stripProxyEnv() {
 }
 
 export function restoreProxyEnv() {
+  if (stripDepth <= 0) return
+  if (--stripDepth > 0) return
   if (!saved) return
   for (const [k, v] of Object.entries(saved)) {
     if (v === undefined) delete process.env[k]

@@ -180,30 +180,6 @@ export const MAX_CONCURRENCY = (() => {
 })()
 
 /**
- * 工具桥接档位（INTEGRATION §1.5）。
- *
- * 上游只认自己的原生工具名，客户端注册的自定义 function 一个都进不去；
- * 想让模型「调工具」只能映射到这五个原生名。三档：`off`（不桥接）/ `safe`（默认）/ `all`。
- *
- * ⚠ `all` 档要谨慎：`remote_read` / `remote_write` / `remote_grep` 作用于
- *   **OrcaTerm 连接的远端主机**，不是调用方本地磁盘。语义不等于同名客户端工具，
- *   所以默认只开 safe（Bash / WebFetch）。
- */
-export const TOOLS_BRIDGE = Object.freeze({
-  safe: Object.freeze({
-    Bash: "execute_command",
-    WebFetch: "fetch",
-  }),
-  all: Object.freeze({
-    Bash: "execute_command",
-    WebFetch: "fetch",
-    Read: "remote_read",
-    Write: "remote_write",
-    Grep: "remote_grep",
-  }),
-})
-
-/**
  * 模型表：**只有这 9 个能对外暴露**。
  *
  * 为什么 id 一定带命名空间：桌面客户端自己的表里 `newModelId`（发给上游）和
@@ -395,6 +371,10 @@ export function staticModels() {
       reasoning: spec.thinking,
       // output 用上游硬上限：声明 32000 会让客户端以为可以要更多，实际会被夹到 8096
       limit: { context: declaredContext(spec), output: MAX_TOKENS_CAP },
+      // 两个 models 形状都要有倍率；缺了编辑器侧会显示「未知」。
+      ...(spec.rate !== undefined ? { rate: spec.rate, rateWas: 0 } : {}),
+      // 全部消耗 hunyuan_ai 额度，没有「免费」模型。
+      free: false,
     }
   }
   return out
@@ -433,9 +413,10 @@ export function providerModels() {
       },
       limit: { context: declaredContext(spec), output: MAX_TOKENS_CAP },
       // 倍率来自腾讯云开发者社区公开的模型倍率表（2026-12-15）。
-      // 只有 0.00x 才是免费；未公开倍率的模型留空，不冒充免费。
+      // ⚠ `rate === 0` 只表示「未给倍率」，**不是免费**：这 9 个模型都消耗
+      //   `hunyuan_ai` 月度额度，所以 free 恒为 false，避免宿主把它们当免费池路由。
       ...(spec.rate !== undefined ? { rate: spec.rate, rateWas: 0 } : {}),
-      free: spec.rate === 0,
+      free: false,
     }
   }
   return out

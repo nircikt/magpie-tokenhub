@@ -16,10 +16,30 @@ import {
   classifyUpstream,
   isAuthCode,
   isAuthFailure,
+  isLoginPage,
+  isQuotaExhausted,
   isRateLimit,
   redactUrl,
   toOpenAiError,
 } from "../src/errors.mjs"
+
+test("额度耗尽：独立识别，且不把 insufficient permission 当额度", () => {
+  assert.equal(isQuotaExhausted({ message: "本月额度已用完" }), true)
+  assert.equal(isQuotaExhausted({ message: "次数已用完，请下月再来" }), true)
+  assert.equal(isQuotaExhausted({ code: 429, message: "insufficient quota" }), true)
+  assert.equal(isQuotaExhausted({ message: "insufficient permission for this model" }), false)
+
+  const info = classifyUpstream({ message: "本月额度已用完" })
+  assert.equal(info.status, 429)
+  assert.equal(info.code, "quota_exhausted")
+  assert.equal(info.type, "quota_exhausted")
+})
+
+test("登录页识别：HTML + 登录特征，普通 HTML 不算", () => {
+  assert.equal(isLoginPage("<html><body>请登录腾讯云控制台</body></html>"), true)
+  assert.equal(isLoginPage('<form><input name="password"></form>'), true)
+  assert.equal(isLoginPage("<html><body>502 Bad Gateway</body></html>"), false)
+})
 
 test("isRateLimit：HTTP 200 + code 429 就是打满（不是 5xx）", () => {
   assert.equal(isRateLimit({ code: 429, message: "Rate limit exceeded: chat-rpm" }), true)

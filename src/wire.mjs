@@ -17,7 +17,7 @@
 import { randomUUID } from "node:crypto"
 
 import { DEFAULT_MODEL } from "./context.mjs"
-import { classifyUpstream, isAuthCode, isRateLimit } from "./errors.mjs"
+import { classifyUpstream, isAuthCode, isRateLimit, toOpenAiError } from "./errors.mjs"
 
 const errorSignals = { isAuthCode, isRateLimit }
 
@@ -39,23 +39,30 @@ function isDoneLine(line) {
 function createIdleWatchdog(timeoutMs, onTimeout) {
   if (!(Number.isFinite(timeoutMs) && timeoutMs > 0)) return { arm() {}, cancel() {} }
   let timer = null
-  let generation = 0
-  const arm = () => {
-    generation += 1
-    const mine = generation
-    if (timer) clearTimeout(timer)
+  let active = false
+  let last = 0
+  const schedule = (ms) => {
     timer = setTimeout(() => {
-      if (mine !== generation) return
       timer = null
+      const left = timeoutMs - (Date.now() - last)
+      if (left > 0) return schedule(left)
+      active = false
       onTimeout()
-    }, timeoutMs)
+    }, Math.max(1, ms))
     // Node 22 的 unref 让看门狗不阻止进程退出（node24 也兼容）。
     if (typeof timer?.unref === "function") timer.unref()
+  }
+  const arm = () => {
+    // 只更新时间戳，不为每一帧 clearTimeout+setTimeout（逐 token 流会制造上千个定时器）。
+    last = Date.now()
+    if (active) return
+    active = true
+    schedule(timeoutMs)
   }
   return {
     arm,
     cancel() {
-      generation += 1
+      active = false
       if (timer) clearTimeout(timer)
       timer = null
     },
@@ -195,8 +202,20 @@ function tryJson(text) {
 function classifySseError(obj) {
   if (!obj || typeof obj !== "object") return null
   const d = unwrapFrame(obj)
-  const hasBody = ["content", "fullContent", "reasoningContent", "reasoning", "choices", "action", "question"]
-    .some((key) => key in d)
+  const hasBody = [
+    "content",
+    "fullContent",
+    "reasoningContent",
+    "reasoning",
+    "choices",
+    "action",
+    "Action",
+    "question",
+    "taskCompletion",
+    "TaskCompletion",
+    "thinking",
+    "Thinking",
+  ].some((key) => key in d)
   if (hasBody) return null
   const { isAuthCode, isRateLimit } = errorSignals
   const code = d.code ?? d.Code ?? d.error?.code
@@ -304,23 +323,42 @@ async function readUpstream(upstreamBody, onFrame, control) {
   const decoder = new TextDecoder()
   let buf = ""
   let head = ""
+  /** 错误分类用的大上限文本（head 只留 4KB，JSON 错误体可能更长） */
+  let errText = ""
   let sawData = false
   let frames = 0
+  const ERR_TEXT_LIMIT = 64 * 1024
 
-  const absorb = (line) => {
-    const trimmed = line.trim()
-    if (!trimmed || !trimmed.startsWith("data:")) return
-    sawData = true
-    if (isDoneLine(line)) return
-    const payload = trimmed.slice(5).trim()
+  /**
+   * SSE 是**事件**协议：一个事件的 `data:` 可以有多行，空行才表示事件结束。
+   * 旧版按单行直接 JSON.parse，上游把长 JSON 折行时每一行都解析失败并被静默丢弃，
+   * 最后变成「有数据帧但没有正文」的空回复。这里按事件聚合后再解析。
+   */
+  let eventName = ""
+  let dataLines = []
+
+  const dispatch = () => {
+    if (!dataLines.length) {
+      eventName = ""
+      return
+    }
+    const payload = dataLines.join("\n").trim()
+    const name = eventName.trim().toLowerCase()
+    eventName = ""
+    dataLines = []
     if (!payload) return
+    sawData = true
+    if (name === "error") {
+      throw failureFrom(payload || "上游在流里返回了错误")
+    }
+    if (isDoneLine(`data: ${payload}`)) return
     // 上游用这两个标记表达「流结束了」，`[ERROR]` 后面跟的是人话
     if (payload.startsWith("[ABORTED]")) return
     if (payload.startsWith("[ERROR]")) {
       throw failureFrom(payload.replace(/^\[ERROR\]:?\s*/, "") || "上游在流里返回了错误")
     }
     const obj = tryJson(payload)
-    if (!obj) return // 半包/脏帧：丢掉，别让它把整条流打断
+    if (!obj) return // 脏帧：丢掉，别让它把整条流打断
     // JSON 错误帧必须先分类再交给正文解析器（red-protocol P1）：
     // `50000,"message":"SESSION_EXPIRED"}` 曾被当成正文帧吞掉，
     // 最后变成「有数据帧但没有正文」的 502，signIn=undefined —— 登录失效信号全丢。
@@ -328,6 +366,21 @@ async function readUpstream(upstreamBody, onFrame, control) {
     if (verdict) throw failureFrom(verdict)
     frames += 1
     onFrame(obj)
+  }
+
+  const absorbLine = (line) => {
+    if (line === "") {
+      dispatch()
+      return
+    }
+    if (line.startsWith(":")) return // 注释 / 心跳
+    const colon = line.indexOf(":")
+    const field = colon < 0 ? line : line.slice(0, colon)
+    let value = colon < 0 ? "" : line.slice(colon + 1)
+    if (value.startsWith(" ")) value = value.slice(1)
+    if (field === "data") dataLines.push(value)
+    else if (field === "event") eventName = value
+    // id / retry 与正文无关：忽略
   }
 
   try {
@@ -338,22 +391,23 @@ async function readUpstream(upstreamBody, onFrame, control) {
       const text = typeof value === "string" ? value : decoder.decode(value, { stream: true })
       if (!text) continue
       buf += text
+      if (errText.length < ERR_TEXT_LIMIT) errText += text.slice(0, ERR_TEXT_LIMIT - errText.length)
 
       if (head.length < HEAD_SNIFF_LIMIT) {
-        head += text
+        head = (head + text).slice(0, HEAD_SNIFF_LIMIT)
         const verdict = sniffHead(head)
         // html / 纯文本立刻判死：早报错能省掉整条流的等待
-        if (verdict === "html" || verdict === "other") throw failureFrom(head)
+        if (verdict === "html" || verdict === "other") throw failureFrom(errText || head)
         if (verdict === "json") {
           // JSON 错误信封（含 `{"code":429}`）可能还没收全，收全了再归一
-          const obj = tryJson(head.replace(/^[\s\uFEFF]+/, ""))
+          const obj = tryJson(errText.replace(/^[\s\uFEFF]+/, ""))
           if (obj) throw failureFrom(obj)
         }
       }
 
       const { lines, rest } = takeLines(buf)
       buf = rest
-      for (const line of lines) absorb(line)
+      for (const line of lines) absorbLine(line)
     }
     // 冲掉 TextDecoder 里剩余的多字节尾巴
     buf += decoder.decode()
@@ -361,10 +415,12 @@ async function readUpstream(upstreamBody, onFrame, control) {
     /* chunksOf 自己负责释放 reader；control 是显式参数，不再有模块级状态要清 */
   }
 
-  if (buf.trim()) absorb(buf)
+  if (buf.trim()) absorbLine(buf.trim())
+  // 流结束但最后一个事件没有空行收尾：照样派发
+  dispatch()
 
   if (!sawData) {
-    const text = head.trim()
+    const text = (errText || head).trim()
     if (!text) throw emptyFailure("上游返回了空响应（HTTP 200，没有任何内容）")
     // 流结束时才收全的 JSON / HTML / 纯文本：走同一条归一
     throw failureFrom(text)
@@ -438,8 +494,15 @@ export function parseDelta(obj, state = {}) {
   if (!content && isActionEnvelope(d)) {
     const body = envelopeBody(d)
     if (body) {
-      content = body
-      state.sentContent = sentContent + body
+      // 同一个信封可能被上游重复推送（收尾帧复读 / 进度快照）：按快照幂等，
+      // 不能每次都 append，否则正文会变成 AnswerAnswer。
+      const lastBody = typeof state.lastEnvelopeBody === "string" ? state.lastEnvelopeBody : ""
+      if (body !== lastBody) {
+        const current = typeof state.sentContent === "string" ? state.sentContent : ""
+        content = body
+        state.sentContent = current.endsWith(body) ? current : current + body
+      }
+      state.lastEnvelopeBody = body
     }
     const think = typeof d.thinking === "string" ? d.thinking : typeof d.Thinking === "string" ? d.Thinking : ""
     if (think && !out.reasoning) {
@@ -545,6 +608,8 @@ export function translateSse(upstreamBody, { model, includeUsage = false, onActi
   return new ReadableStream({
     async start(controller) {
       let closed = false
+      /** 是否已经发过正文/思考：决定错误用「断流」还是「SSE error 帧」收尾。 */
+      let emittedVisible = false
       const push = (text) => {
         if (closed) return
         try {
@@ -590,6 +655,10 @@ export function translateSse(upstreamBody, { model, includeUsage = false, onActi
          */
         let emittedText = ""
         const MARK = /\{\s*"action"\s*:/i
+        /** 信封保持的硬上限：超过这个长度/时长就当作普通正文放行，避免长回答停摆。 */
+        const HOLD_MAX_CHARS = 4096
+        const HOLD_MAX_MS = 1500
+        let holdAt = 0
         // 模型常把信封当代码块写：```json ⏎ {"action":…} ⏎ ```
         // 开头是围栏就整体按住 —— 否则围栏先流出去、收尾再把正文取出来就没处放了（无法回撤）。
         const FENCE_START = /^\s*```/i
@@ -639,22 +708,47 @@ export function translateSse(upstreamBody, { model, includeUsage = false, onActi
             }
             return
           }
-          let safeLen
-          if (FENCE_START.test(acc)) {
+
+          // 只扫描「还没发出去」的尾巴：整段 acc 每帧重扫是 O(n²)，长回答会明显吃 CPU。
+          const tail = acc.slice(emitted)
+          let safeRel = tail.length
+          let held = false
+          if (emitted === 0 && FENCE_START.test(acc)) {
             // 围栏开头：**只有**「围栏后面马上就是 JSON 对象」才整体按住（那可能是信封）。
             // 普通代码块（```js / ```python …）必须正常流式 —— 旧版一律按住，
             // 长代码答案全程零输出，客户端看起来就是卡死（红队 rt-stream D7）。
             const body = acc.replace(/^\s*```[^\n]*\n?/, "")
             const possibleEnvelope = body === "" || /^\s*\{/.test(body)
             // 兜底：真是「```json {…}」代码块又长到不像信封，就别再压着了
-            safeLen = possibleEnvelope && acc.length <= 2000 ? 0 : acc.length
+            if (possibleEnvelope && acc.length <= 2000) {
+              safeRel = 0
+              held = true
+            }
           } else {
-            const m = MARK.exec(acc)
-            const open = unclosedJsonStart(acc)
-            safeLen = m ? m.index : open >= 0 ? open : acc.length
+            const m = MARK.exec(tail)
+            const open = unclosedJsonStart(tail)
+            const idx = m ? m.index : open
+            if (idx >= 0) {
+              // 只有「短且还没收尾」的疑似信封才按住；超过 4KB 或 1.5s 就放行。
+              const pending = tail.length - idx
+              const holding = holdAt > 0 && Date.now() - holdAt < HOLD_MAX_MS
+              if (pending <= HOLD_MAX_CHARS && (holdAt === 0 || holding)) {
+                safeRel = idx
+                held = true
+              } else {
+                holdAt = 0
+              }
+            }
           }
+          if (held) {
+            if (!holdAt) holdAt = Date.now()
+          } else {
+            holdAt = 0
+          }
+          const safeLen = emitted + safeRel
           if (safeLen > emitted) {
             push(frame({ content: acc.slice(emitted, safeLen) }))
+            emittedVisible = true
             emitted = safeLen
             emittedText = acc.slice(0, safeLen)
           }
@@ -664,7 +758,10 @@ export function translateSse(upstreamBody, { model, includeUsage = false, onActi
           upstreamBody,
           (obj) => {
             const delta = parseDelta(obj, state)
-            if (delta.reasoning) push(frame({ reasoning_content: delta.reasoning }))
+            if (delta.reasoning) {
+              push(frame({ reasoning_content: delta.reasoning }))
+              emittedVisible = true
+            }
             if (delta.content) flushPrefix()
             if (delta.reasoning || delta.content) watchdog.arm()
           },
@@ -721,8 +818,10 @@ export function translateSse(upstreamBody, { model, includeUsage = false, onActi
         // 收尾同样按「已发文本是否是新正文的前缀」判断，避免改写后用长度切出错位片段
         if (!finalText.startsWith(emittedText)) {
           if (finalText) push(frame({ content: finalText }))
+          emittedVisible = true
         } else if (finalText.length > emitted) {
           push(frame({ content: finalText.slice(emitted) }))
+          emittedVisible = true
         }
         emitted = finalText.length
         emittedText = finalText
@@ -747,11 +846,40 @@ export function translateSse(upstreamBody, { model, includeUsage = false, onActi
           /* 已经关闭 */
         }
       } catch (err) {
-        closed = true
+        watchdog.cancel()
+        if (control.cancelled) {
+          closed = true
+          try {
+            controller.close()
+          } catch {
+            /* 已取消 */
+          }
+          return
+        }
+        // 已经发过正文/思考：HTTP 200 改不了，用 SSE error 帧 + finish_reason:"error"
+        // 收尾，别让客户端只看到「半截 200 突然断流」（BA6）。
+        // 还没发过正文（只有 role 帧）：保持 reject，非流式聚合/测试能拿到真实错误。
+        if (!emittedVisible) {
+          try {
+            controller.error(err)
+          } catch {
+            /* 流已被取消 */
+          }
+          return
+        }
         try {
-          controller.error(err)
+          const payload = toOpenAiError(err)
+          push(`data: ${JSON.stringify(payload)}\n\n`)
+          push(frame({}, "error"))
+          push(DONE_FRAME)
+          closed = true
+          controller.close()
         } catch {
-          /* 流已被取消 */
+          try {
+            controller.error(err)
+          } catch {
+            /* 流已被取消 */
+          }
         }
       }
     },
@@ -876,7 +1004,9 @@ export function parseAnswerEnvelope(text) {
   }
   if (!isActionEnvelope(obj)) return null
   const action = String(obj.action ?? obj.Action ?? "").trim().toLowerCase()
-  const reasoning = String(obj.thinking ?? obj.Thinking ?? "")
+  const rawThinking = obj.thinking ?? obj.Thinking
+  // `thinking: true` 是布尔标记，不是思考正文；String(true) 会变成 "true" 被当正文发出去。
+  const reasoning = typeof rawThinking === "string" ? rawThinking : ""
   return { action, text: envelopeBody(obj), reasoning }
 }
 

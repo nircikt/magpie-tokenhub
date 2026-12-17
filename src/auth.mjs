@@ -85,7 +85,9 @@ export function resolveRefreshLead({
 export function pluginOptions() {
   try {
     const here = dirname(fileURLToPath(import.meta.url))
-    const pkg = JSON.parse(readFileSync(join(here, "..", "..", "package.json"), "utf8"))
+    // `here` 是 `<plugin>/src`，往上**一级**才是插件根；多退一级会读到安装缓存目录，
+    // 结果是 magpie.options 永远读不到（静默返回 {}）。
+    const pkg = JSON.parse(readFileSync(join(here, "..", "package.json"), "utf8"))
     const options = pkg?.magpie?.options
     return options && typeof options === "object" && !Array.isArray(options) ? options : {}
   } catch {

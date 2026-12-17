@@ -1,3 +1,47 @@
+## 1.0.4 — 2026-12-18
+
+**删除工具桥 + 协议/架构审计项收口**
+
+### 删除
+
+1. **工具桥整体移除**：`TOOLS_BRIDGE` / `bridgeLevel` / `bridgePlan` / `toolPrompt` 全部删除；
+   `user.setting.tools` / `approvedTools` / `approvedMCPTools` 恒为空；不再输出
+   `X-OrcaTerm-Bridge` / `X-OrcaTerm-Unsupported-Tools`。上游只回 `action:"review"`，
+   模型想调客户端工具时转成可读说明，不伪造 `tool_calls`。
+
+### 修复（P0/P1）
+
+2. **非流式 429 崩溃**：`loader.mjs` 聚合阶段引用了作用域外的 `text`，实测返回
+   `502 text is not defined`。现在正确回到 429 + Retry-After，并参与换道。
+3. **HTML 登录页不触发重登**：新增 `isLoginPage()`；登录页 HTML → 401 +
+   `X-Magpie-Sign-In: expired`，普通网关 HTML 仍是 502。
+4. **SSE 多行 data 被静默丢弃**：按事件聚合 `data:` 行（空行才派发），并识别
+   `event: error`；规范允许的折行不会再变成空回复。
+5. **额度耗尽被当成分钟限流**：新增 `isQuotaExhausted()`；月度额度/余额耗尽 → 终局
+   429 `quota_exhausted`，不轮换四条道、不罚车道；`insufficient permission` 不再误判。
+6. **Retry-After 被滚动窗口抵消**：`penalize()` 清空该车道的窗口记录；实测
+   `Retry-After: 7` 不再被拖成 53 秒。
+7. **发送前无上限等待**：`eligibleIn` 超过 12 秒直接换道/返回 429，不在本地睡到宿主超时。
+8. **conversationId 双份上下文**：历史只走 transcript，每次请求生成新 cid；删除会话表，
+   `sessionID` 缺失时也不会让所有聊天共用一个 cid。
+9. **正文出现 `{"action":` 时流式停摆**：只扫描未发送尾巴，并加 4KB / 1.5s 硬上限；
+   长回答不会因为引用一段 JSON 就停到流结束。
+10. **流内错误只断流**：已发正文后改用 SSE error 帧 + `finish_reason:"error"` 收口；
+    失败路径补 `watchdog.cancel()`，不再留下 120 秒定时器。
+11. **长回答 O(n²) 扫描**：`flushPrefix` 改为只扫描未发送尾巴，看门狗改为单定时器 +
+    时间戳续期。
+12. **`free` 语义错误**：`rate === 0` 不再标成免费；9 个模型都消耗 `hunyuan_ai` 额度，
+    `free` 恒为 false；config 静态表补上 `rate`。
+13. **system 重复发送**：system 只进 `input.emphasisPrompt`，不再同时拼进 `input.input`。
+14. **`pluginOptions()` 路径错误**：从 `src/` 往上两级读到插件目录之外，改为一级。
+15. **全局 `uncaughtException` 移除**：不再吞掉宿主内其它 provider 的传输层异常；
+    代理 env 剥离改为引用计数，并发 `directFetch` 不会互相恢复/剥离。
+
+### 验证
+
+- `node --test --test-force-exit` → **317 通过 / 0 失败**
+- `node scripts/check.mjs` → **98 通过 / 0 警告 / 0 失败**
+
 ## 1.0.3 — 2026-12-16
 
 **文档、倍率与额度更新**：README 按 WorkBuddy 风格精简；按 2026-12-15 公开倍率表更新 9 个模型展示名与 `rate`，去掉不准确的 `Free` 标记；额度钩子恢复查询 `DescribeUserBillingStatus`，卡片显示 `hunyuan_ai` 月度额度（失败时回退静态倍率说明，异常不外抛）。

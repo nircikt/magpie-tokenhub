@@ -13,8 +13,6 @@ import assert from "node:assert/strict"
 import {
   actionOf,
   authHeaders,
-  bridgeLevel,
-  bridgePlan,
   credentialOf,
   failureResponse,
   headKind,
@@ -34,7 +32,6 @@ const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f
 
 afterEach(() => {
   globalThis.fetch = realFetch
-  delete process.env.ORCATERM_TOOLS_BRIDGE
 })
 
 const COOKIE_CREDS = {
@@ -157,9 +154,8 @@ test("loader：system 走 emphasisPrompt（不再只往 input.input 拼前缀）
   assert.equal("emphasisPrompt" in body, false)
 })
 
-test("loader：同一账号复用同一个 conversationId，换账号就换一个", async () => {
+test("loader：每次请求都换新 conversationId（历史只走 transcript，不叠服务端历史）", async () => {
   const calls = mockFetch(() => sseResponse(SSE_BASIC))
-  // 一个 loaderHook 实例 = 一份会话表/节流状态（插件装一次只有一份）
   const hook = loaderHook({}, { minIntervalMs: 0 })
   const send = async (creds) => {
     const { fetch: upstreamFetch } = await hook(async () => creds)
@@ -172,8 +168,8 @@ test("loader：同一账号复用同一个 conversationId，换账号就换一�
   await send(OAUTH_CREDS)
 
   const ids = calls.map((c) => JSON.parse(c.init.body).conversationId)
-  assert.equal(ids[0], ids[1])
-  assert.notEqual(ids[0], ids[2])
+  assert.equal(new Set(ids).size, 3, "三次请求必须是三个不同的 cid")
+  for (const id of ids) assert.match(id, /^cid-[0-9a-f-]+-orcaterm$/)
 })
 
 test("loader：max_tokens 夹紧到 8096（超了不发上游）", async () => {
@@ -278,10 +274,11 @@ test("loader：空响应 → 502 显式错误（铁律 4：不静默空回复）
   assert.equal((await res.json()).error.code, "upstream_empty")
 })
 
-test("loader：HTML 登录页 → 502（不交给 wire 去翻译成「空回复」）", async () => {
+test("loader：HTML 登录页 → 401 + 重新登录信号（不是 502）", async () => {
   mockFetch(() => new Response("<html><body>请登录</body></html>", { status: 200 }))
   const res = await makeLoader()(BASIC_ARGS)
-  assert.equal(res.status, 502)
+  assert.equal(res.status, 401)
+  assert.equal(res.headers.get("x-magpie-sign-in"), "expired")
 })
 
 // ── 成功路径 ─────────────────────────────────────────────────────────
@@ -318,22 +315,6 @@ test("loader：上游给 x-orcaterm-action 时透出给客户端（区分追问�
 
   assert.equal(res.headers.get("x-orcaterm-action"), "review")
   await res.text() // 把流读干，避免悬挂
-})
-
-test("loader：工具桥默认 safe —— Bash 可桥、Read 记进 Unsupported-Tools", async () => {
-  mockFetch(() => sseResponse(SSE_BASIC))
-
-  const res = await makeLoader()({
-    ...BASIC_ARGS,
-    tools: [
-      { type: "function", function: { name: "Bash" } },
-      { type: "function", function: { name: "Read" } },
-    ],
-  })
-
-  assert.equal(res.headers.get("x-orcaterm-bridge"), "safe")
-  assert.equal(res.headers.get("x-orcaterm-unsupported-tools"), "Read")
-  await res.text()
 })
 
 // ── 未登录 / 非热路径入口 ─────────────────────────────────────────────
@@ -403,7 +384,7 @@ test("loader：没给 getAuth 时回落 input.getAuth / input.auth（仍然只�
   await res2.text()
 })
 
-// ── 纯函数：凭据 / 判定 / 工具桥 ──────────────────────────────────────
+// ── 纯函数：凭据 / 判定 ───────────────────────────────────────────────
 
 test("credentialOf：按 metadata.kind 分流，kind 缺失时按形状推断", () => {
   assert.equal(credentialOf(COOKIE_CREDS).kind, "cookie")
@@ -466,35 +447,27 @@ test("failureResponse：分流表逐条（错误信封 → 状态码 + 类型 + 
   assert.equal(failureResponse("boom", { httpStatus: 503 }).status, 503)
 })
 
-test("bridgeLevel：off / safe（默认）/ all，未知值回落 safe", () => {
-  assert.equal(bridgeLevel(""), "safe")
-  assert.equal(bridgeLevel(undefined), "safe")
-  assert.equal(bridgeLevel("all"), "all")
-  assert.equal(bridgeLevel("off"), "off")
-  assert.equal(bridgeLevel("0"), "off")
-  assert.equal(bridgeLevel("nonsense"), "safe")
+test("非流式：首帧之后再来 429 → 429（不是 502 text is not defined）", async () => {
+  mockFetch(
+    () =>
+      sseResponse(
+        `data: ${JSON.stringify({ content: "hi" })}\n\n` +
+          `data: ${JSON.stringify({ code: 429, message: "busy" })}\n\n`,
+      ),
+  )
+  const res = await makeLoader()({ ...BASIC_ARGS, stream: false })
+  assert.equal(res.status, 429)
+  assert.ok(res.headers.get("retry-after"))
+  assert.equal((await res.json()).error.code, "rate_limited")
 })
 
-test("bridgePlan：all 档把 Read/Write/Grep 也桥过去，safe 档不桥", () => {
-  const tools = ["Bash", "WebFetch", "Read", "Write", "Grep", "Task"].map((name) => ({ function: { name } }))
-
-  const safe = bridgePlan(tools, "safe")
-  assert.deepEqual(
-    safe.mapped.map((m) => m.to),
-    ["execute_command", "fetch"],
-  )
-  assert.deepEqual(safe.unsupported, ["Read", "Write", "Grep", "Task"])
-
-  const all = bridgePlan(tools, "all")
-  assert.deepEqual(
-    all.mapped.map((m) => m.to),
-    ["execute_command", "fetch", "remote_read", "remote_write", "remote_grep"],
-  )
-  assert.deepEqual(all.unsupported, ["Task"])
-
-  const off = bridgePlan(tools, "off")
-  assert.equal(off.mapped.length, 0)
-  assert.equal(off.unsupported.length, 6)
+test("额度耗尽：终局 429 + quota_exhausted，只打一次上游（不轮换四条道）", async () => {
+  const calls = mockFetch(() => jsonResponse({ code: 429, message: "本月额度已用完" }))
+  const res = await makeLoader()({ ...BASIC_ARGS, stream: true })
+  assert.equal(res.status, 429)
+  assert.equal((await res.json()).error.code, "quota_exhausted")
+  assert.equal(res.headers.get("retry-after"), "3600")
+  assert.equal(calls.length, 1, "额度是账号级单池，换 agent 没有意义")
 })
 
 // ── 宿主存活：任何异常都不能冒出去 ────────────────────────────────────────

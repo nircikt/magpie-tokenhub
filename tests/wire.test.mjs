@@ -411,3 +411,20 @@ test("客户端取消：上游连接必须一起放开（否则连接泄漏）",
   await new Promise((resolve) => setTimeout(resolve, 30))
   assert.equal(cancelled, true, "客户端断开后上游也得断开")
 })
+
+test("SSE 多行 data：按事件 join 后再解析（规范允许折行）", async () => {
+  const text = 'data: {"content":\ndata: "hello"}\n\ndata: [DONE]\n\n'
+  const out = await readAll(translateSse(text))
+  assert.equal(contentOf(framesOf(out)), "hello")
+})
+
+test("event: error 的纯文本 data 也必须是显式错误，不能被丢掉", async () => {
+  await assert.rejects(
+    () => readAll(translateSse("event: error\ndata: 本月额度已用完\n\n")),
+    (err) => {
+      assert.equal(err.statusCode, 429)
+      assert.equal(err.code, "quota_exhausted")
+      return true
+    },
+  )
+})

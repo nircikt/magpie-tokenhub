@@ -68,12 +68,30 @@ export function isAuthCode(payload) {
 }
 
 /**
- * 限流 / 额度耗尽的特征串。
+ * 真正的「分钟级限流」特征串。
  *
- * 额度用完也归到 429 而不是 502：对 magpie 来说两者的动作是一样的 ——
- * 这个号暂时不能用了，换下一个。归成 502 它会当成上游故障、反复打同一个号。
+ * ⚠ 这里**不能**放裸 `quota|额度|insufficient|allowance`：
+ *   · 本月额度用完不是「换个 agent 车道就能恢复」，轮换只会白打 4 次；
+ *   · `insufficient permission` 是鉴权/权限问题，不是限流。
+ * 额度耗尽由 isQuotaExhausted() 单独识别，走终局 429（不轮换、不罚车道）。
  */
-const RATE_TOKENS = /rate.?limit|too.?many|throttl|频繁|限流|quota|额度|次数已用完|余额不足|allowance|insufficient/i
+const RATE_TOKENS =
+  /rate.?limit|too.?many|throttl|频繁|限流|quota (?:exceeded|exhausted)|额度已用完|次数已用完|本月额度已/i
+
+/**
+ * 账号级额度/余额耗尽（月度池、余额不足）。
+ *
+ * 与分钟限流的区别：恢复时间是「下个月/充值后」，轮换 agent 没有任何意义。
+ * 只认明确短语，不用裸 `insufficient`（避免把 `insufficient permission` 当额度）。
+ */
+const QUOTA_EXHAUSTED_TOKENS =
+  /(?:本月|当月|月度|monthly|month)[^。；;\n]{0,24}(?:额度|quota)[^。；;\n]{0,16}(?:用完|耗尽|不足|超出|exceed|reached|limit)|(?:额度|quota|次数|余额)[^。；;\n]{0,12}(?:已用完|已耗尽|用完|耗尽|余额不足|不足|exceeded|exhausted)|insufficient (?:quota|balance|credit)/i
+
+/** 账号额度/余额是否已经耗尽（终局；不换道）。 */
+export function isQuotaExhausted(payload) {
+  const f = normalize(payload)
+  return QUOTA_EXHAUSTED_TOKENS.test(f.combined)
+}
 
 /**
  * 把 URL 的查询串抹掉（SPEC 铁律 6）。
@@ -217,6 +235,20 @@ export function isAuthFailure(payload) {
 }
 
 /**
+ * HTML 登录页：cookie 链路的 skey 失效时，上游常常回 200 + 腾讯云登录页，
+ * 而不是 JSON 错误。必须识别成 401 + sign_in_expired，否则用户只看到「非 SSE」。
+ *
+ * 只认明确的登录页特征（表单/passport/登录标题），不把普通网关 HTML 当登录页。
+ */
+export function isLoginPage(payload) {
+  const f = normalize(payload)
+  if (!f.looksHtml) return false
+  return /<(?:form|input)[^>]*(?:passwd|password|login|account)|passport\.|cloud\.tencent\.com\/login|登录腾讯云|账号登录|微信扫码登录|请(?:先)?登录|登录[^<]{0,8}控制台/i.test(
+    f.text,
+  )
+}
+
+/**
  * 上游 JSON / 纯文本 / 429 信封 / HTML 登录页 → 归一错误。
  *
  * 判定顺序有讲究：先看登录（`NEED_UIN_AND_SKEY` 里也含 "SKEY"，但绝不可能是限流），
@@ -242,6 +274,9 @@ export function classifyUpstream(payload) {
 
   if (isAuthFailure(payload)) {
     return { status: 401, type: "authentication_error", message, signIn: "expired" }
+  }
+  if (isQuotaExhausted(payload)) {
+    return { status: 429, type: "quota_exhausted", code: "quota_exhausted", message }
   }
   if (isRateLimit(payload)) {
     return { status: 429, type: "rate_limit_error", message }

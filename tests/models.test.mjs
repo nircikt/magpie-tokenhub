@@ -7,7 +7,7 @@
 //   · displayModelId 反向；未知原样返回
 //   · staticModels()（modalities 数组 + tool_call 下划线）与
 //     providerModels()（capabilities.input 对象 + toolcall 无下划线）**形状不能混**
-//   · 常量：CHAT_URL 带全参数、上限、裁剪阈值、限流间隔、工具桥映射
+//   · 常量：CHAT_URL 带全参数、上限、裁剪阈值、限流间隔
 //   · ICON 是 data:image/png;base64 的合法 PNG，且 ≤1MB
 //   · package.json 的 magpie 元数据与源码一致
 //
@@ -35,7 +35,6 @@ import {
   TRIM_TARGET_CHARS,
   KEEP_RECENT_MESSAGES,
   MIN_REQUEST_INTERVAL_MS,
-  TOOLS_BRIDGE,
   modelSpecs,
   canonicalModelId,
   displayModelId,
@@ -103,18 +102,18 @@ test("常量：对话 URL 必须带全参数（csrfCode 空值也要带）", () 
   assert.equal(MIN_REQUEST_INTERVAL_MS, 6000, "10 次/分钟 → 6000ms")
 })
 
-test("工具桥：safe 只开 Bash/WebFetch，all 再加三个 remote_*", () => {
-  assert.deepEqual(Object.keys(TOOLS_BRIDGE.safe).sort(), ["Bash", "WebFetch"])
-  assert.deepEqual(Object.keys(TOOLS_BRIDGE.all).sort(), ["Bash", "Grep", "Read", "WebFetch", "Write"])
-  assert.equal(TOOLS_BRIDGE.safe.Bash, "execute_command")
-  assert.equal(TOOLS_BRIDGE.safe.WebFetch, "fetch")
-  assert.equal(TOOLS_BRIDGE.all.Read, "remote_read")
-  assert.equal(TOOLS_BRIDGE.all.Write, "remote_write")
-  assert.equal(TOOLS_BRIDGE.all.Grep, "remote_grep")
-  // all ⊇ safe
-  for (const [name, upstream] of Object.entries(TOOLS_BRIDGE.safe)) {
-    assert.equal(TOOLS_BRIDGE.all[name], upstream)
+test("free 恒为 false：9 个模型都消耗 hunyuan_ai 额度，rate=0 只是没给倍率", () => {
+  const models = providerModels()
+  for (const [name, model] of Object.entries(models)) {
+    assert.equal(model.free, false, `${name} 不能被当成免费池模型`)
+    assert.equal(model.capabilities.toolcall, false, `${name} 上游不支持客户端工具`)
   }
+  // 两个 models 形状都要有倍率（rate=0 也要显式给）
+  assert.equal(models["DeepSeek-V4-Flash"].rate, 0)
+  assert.equal(models["Hy3"].rate, 0)
+  const statics = staticModels()
+  assert.equal(statics["DeepSeek-V4-Flash"].rate, 0)
+  assert.equal(statics["GLM-5.3 0.69x"].rate, 0.69)
 })
 
 test("ICON 是合法的 data:image/* data URI，且 ≤1MB", () => {
@@ -244,9 +243,9 @@ test("providerModels()：provider.models 形状（capabilities.input 对象 + to
       { text: true, image: false, audio: false, video: false, pdf: false },
       "输出模态同样五个键写全：漏一个等于「厂商未表态」",
     )
-    // 倍率来自公开倍率表：0.00x 才是免费，未公开倍率不冒充免费
+    // 倍率来自公开倍率表；free 与 rate 无关：9 个模型都消耗 hunyuan_ai 额度，恒为 false
     const spec = modelSpecs().find((s) => s.name === name)
-    assert.equal(m.free, spec.rate === 0, `${name} 的免费标记与倍率一致`)
+    assert.equal(m.free, false, `${name} 不能被当成免费池模型`)
     if (spec.rate !== undefined) {
       assert.equal(m.rate, spec.rate, `${name} 的倍率与公开倍率表一致`)
       assert.equal(m.rateWas, 0, `${name} 没有原价折扣`)

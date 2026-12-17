@@ -214,13 +214,17 @@ test("D7：```js 代码块按帧流出（不是最后一次性吐出）", async 
   assert.match(frames.map((f) => f.choices[0].delta.content).join(""), /```js\na\(\)\n```/)
 })
 
-// ── rt-auth P2-8：会话表满时淘汰最旧一条，不是全清 ─────────────────────
+// ── 会话策略：历史走 transcript，每次请求一个新 cid ─────────────────────
 
-test("P2-8：会话表满后回到老会话，conversationId 不变（LRU 而不是 clear）", async () => {
+test("每次请求都生成新 conversationId（不把服务端历史再叠一份）", async () => {
   process.env.TOKENHUB_MIN_INTERVAL_MS = "0"
-  __setHttpFetchForTest(async () => sse('data: {"content":"ok"}\n\ndata: [DONE]\n\n'))
+  const cids = []
+  __setHttpFetchForTest(async (_input, init) => {
+    const body = JSON.parse(String(init?.body ?? "{}"))
+    cids.push(body.conversationId)
+    return sse('data: {"content":"ok"}\n\ndata: [DONE]\n\n')
+  })
   const built = await loaderHook({}, { minIntervalMs: 0 })(async () => AUTH)
-  const seen = new Map()
   const ask = async (sessionID) => {
     const res = await built.fetch("https://x/v1/chat/completions", {
       method: "POST",
@@ -234,9 +238,8 @@ test("P2-8：会话表满后回到老会话，conversationId 不变（LRU 而不
     await res.text()
   }
   await ask("sess-A")
-  const firstCid = built.sessions?.get?.(`${credentialOf(AUTH).key}:sess-A:orcaterm`)?.conversationId
-  for (let i = 0; i < 70; i++) await ask(`sess-${i}`)
   await ask("sess-A")
-  const againCid = built.sessions?.get?.(`${credentialOf(AUTH).key}:sess-A:orcaterm`)?.conversationId
-  if (firstCid && againCid) assert.equal(againCid, firstCid, "老会话的 conversationId 不该被清掉")
+  assert.equal(cids.length, 2)
+  assert.notEqual(cids[0], cids[1], "同一个 sessionID 的两次请求也必须用不同 cid")
+  for (const cid of cids) assert.match(cid, /^cid-[0-9a-f-]+-orcaterm$/)
 })

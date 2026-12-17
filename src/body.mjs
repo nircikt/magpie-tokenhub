@@ -25,9 +25,6 @@ import {
   newConversationId,
 } from "./context.mjs"
 
-/** 上游对 `input.input` 提示词的首尾标记：不清不楚的拼接会让模型把人设当成用户发言。 */
-const SYSTEM_OPEN = "[system instructions, higher priority than the conversation]"
-const SYSTEM_CLOSE = "[end of system instructions]"
 const HISTORY_OPEN = "[earlier in this conversation]"
 const HISTORY_CLOSE = "[end of earlier conversation]"
 
@@ -276,8 +273,7 @@ export function clampMaxTokens(value) {
  * OpenAI body → 上游 body。
  *
  * @param {any} body OpenAI 兼容请求体（`{ model, messages, ... }`）
- * @param {{ conversationId?: string, userId?: string, toolPrompt?: string }} options
- *   `toolPrompt` 是工具桥接清单（由 loader 生成），和 system 一起进 `emphasisPrompt`。
+ * @param {{ conversationId?: string, userId?: string }} options
  * @returns {{
  *   conversationId: string, user: object, input: object, stream: true, emphasisPrompt: string
  * }}
@@ -286,7 +282,7 @@ export function clampMaxTokens(value) {
  *   是因为腾讯这套接口对未知字段零容忍（额度接口多一个字段就回 `property xxx should not exist`），
  *   而 `JSON.stringify` 正是 loader 发给上游的那一步 —— 不可枚举就不会多发一份。
  */
-export function toUpstreamBody(body, { conversationId, userId, toolPrompt = "" } = {}) {
+export function toUpstreamBody(body, { conversationId, userId } = {}) {
   const rawMessages = Array.isArray(body?.messages) ? body.messages : []
   const { messages } = trimTranscript(rawMessages)
 
@@ -352,14 +348,14 @@ export function toUpstreamBody(body, { conversationId, userId, toolPrompt = "" }
     ? `${HISTORY_OPEN}\n${transcript.join("\n")}\n${HISTORY_CLOSE}\n\n`
     : ""
 
-  // system 进 input.input 的那一份只是兜底 —— 真正的注入点是 emphasisPrompt。
-  const systemPrefix = systemText ? `${SYSTEM_OPEN}\n${systemText}\n${SYSTEM_CLOSE}\n\n` : ""
+  // system **只**走 emphasisPrompt。旧版还把它重复拼进 input.input 当兜底，
+  // 等于每次请求把整段系统提示词发两遍（Codex/Claude 的系统提示词很长）。
+  // emphasisPrompt 已被四条产品线实测确认是服务端高优先级槽位，这里不再重复。
+  let content = transcriptPrefix + (inputText ?? "")
+  if (!content.trim()) content = NO_INPUT_NOTE
 
-  let content = systemPrefix + transcriptPrefix + (inputText ?? "")
-  if (!content.trim()) content = systemPrefix ? `${systemPrefix}${NO_INPUT_NOTE}` : NO_INPUT_NOTE
-
-  // 服务端高优先级槽位：system + 工具清单。空串是合法的（= 不注入）。
-  const emphasisPrompt = [systemText, String(toolPrompt ?? "").trim()].filter(Boolean).join("\n\n")
+  // 服务端高优先级槽位。空串是合法的（= 不注入）。
+  const emphasisPrompt = systemText
 
   const modelId = canonicalModelId(body?.model ?? DEFAULT_MODEL)
   const thinking = THINKING_BY_ID.get(modelId) ?? false

@@ -175,6 +175,9 @@ export function createPacer({
       const until = clock() + dur
       if (until > lane.coolUntil) lane.coolUntil = until
       lane.tokens = 0
+      // 权威 Retry-After 同时代表「上游的滚动窗口已经翻篇」：不清 sent 的话，
+      // 窗口里已有的 10 条记录会让冷却结束后继续睡到最早记录滑出（7s 变 53s）。
+      lane.sent = []
       lane.at = clock()
     },
 

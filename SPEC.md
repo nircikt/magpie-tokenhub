@@ -40,10 +40,10 @@ Content-Type: application/json
   input: {
     id: randomUUID(),          // 必须 v4
     type: "start",
-    input: "<文本>",            // 兜底：system 前缀 + transcript 也拼在这里
+    input: "<文本>",            // 历史 transcript + 本轮提问（system 不重复放这里）
     files: [],                  // 图片：base64 放这里
     historyMessages: [],        // 恒空；历史以 transcript 写进 input.input
-    emphasisPrompt: "<system + 工具清单>",   // ← 服务端高优先级槽位，压人设靠它
+    emphasisPrompt: "<system>",              // ← 服务端高优先级槽位，压人设靠它
   },
   stream: true,
 }
@@ -52,9 +52,9 @@ Content-Type: application/json
 > `name=<agent>` 是唯一的选道方式（四条产品线同构，见 §1.5）；`csrfCode` 空值也要带，
 > `sseresume=true` 影响服务端会话恢复。
 >
-> `emphasisPrompt` 是未公开字段，但它才是"系统提示词"的正确落点：服务端把它拼到系统提示词后部，
+> `emphasisPrompt` 是未公开字段，但它才是"系统提示词"的唯一正确落点：服务端把它拼到系统提示词后部，
 > 实测能压过 OrcaTerm 出厂运维人设。直接往 `input.input` 里塞 `[System]` 段无效（被当用户输入）。
-> 两者同时用：`input.emphasisPrompt` 为主，`input.input` 前缀为兜底。
+> **不要再把 system 重复拼进 `input.input`**：那等于每个请求发两份系统提示词。
 > **顶层 `emphasisPrompt` 是不可枚举字段**（`JSON.stringify` 不会发出去），不要放错层级。
 
 ### 1.2 鉴权（本机实测 2026-11-30）
@@ -148,7 +148,7 @@ SSE 帧里三套正文来源，必须都处理：
 | 限流 | 10 次/分钟/**agent**（四条道互不挤占）→ 单条车道最小间隔 6000ms | 打满返回 **HTTP 200 + `{"code":429}`**；可换道，额度不因此增加 |
 | 额度 | `hunyuan_ai` 1000 次/月，**账号级单池**（四 agent、9 模型共用） | 用完归 429，不归 502 |
 | 有效上下文 | ~200000 字符（超出丢中间） | 超阈值裁最老轮次，保留 system + 最近 8 轮 |
-| 工具执行 | 上游**不执行**，只发 `action:"review"` | 降级成文本，工具由客户端在本机跑 |
+| 工具执行 | 上游**不执行**，只发 `action:"review"` | 转成可读说明；不做工具桥、不伪造 `tool_calls`，`tools` 恒空 |
 
 ## 4. 模块契约
 
@@ -183,7 +183,7 @@ export function newConversationId(agent): string // `cid-${randomUUID()}-${agent
 
 ### src/body.mjs
 ```js
-/** OpenAI body → 上游 body。system 拼进 input.input 前缀（上游无 system 字段）。 */
+/** OpenAI body → 上游 body。system 只进 emphasisPrompt（上游无 system 字段）。 */
 export function toUpstreamBody(body, { conversationId, userId })
 /** 从 messages 里摘出 system 文本（第一条起、按序、去空） */
 export function extractSystem(messages): string
@@ -296,13 +296,15 @@ export function modelsHook()   // async (getAuth) => Record<string, object>
 8. **节流与罚都按车道（账号 + agent）**：`laneKeyOf(credKey, agent)`；罚整个账号会误伤另外三条道。
 9. **轮转只在还没写字节时发生**：流式响应一旦 return 就不可能换道；全部撞墙必须透 429
    并带 `x-tokenhub-agents-tried` / `x-tokenhub-agent`，绝不空 200。
-10. **cid 尾缀随 agent**：`cid-<uuid v4>-<agent>`；换道沿用旧 cid = 串上下文。
+10. **每次请求一个新 cid**：`cid-<uuid v4>-<agent>`；历史已经写进 transcript，复用 cid 会让上游
+    再叠一份服务端历史。换道必须换 cid，不能沿用旧值。
 
 ## 6. 测试要求
 
 - `node --test`，全部纯单元（mock fetch / mock SSE），**不联网**。
-- 必测：body 转换（system 前缀、transcript、uuid）、SSE 三套正文来源、`\r` 行尾、半包、缺 `[DONE]`、
-  429 信封、401 判据、max_tokens 夹紧、裁剪边界、模型别名归一、`magpie` 元数据一致性。
+- 必测：body 转换（system 只进 emphasisPrompt、transcript、每次新 cid、uuid）、SSE 三套正文来源、
+  `\r` 行尾、半包、多行 `data:`、缺 `[DONE]`、429 信封、额度耗尽终局、401 判据、
+  max_tokens 夹紧、裁剪边界、模型别名归一、`magpie` 元数据一致性。
 - agent 维度另测：模型 id 前缀解析（`ssl/glm-5.3`、`cvm/TokenHub/kimi-k3`、`tokenhub/TokenHub/glm-5.3`
   不误判）、pinned 不轮转、429 换道顺序与全撞墙时的诊断头、`laneKeyOf` 车道隔离、
   `newConversationId` 尾缀随 agent、`TOKENHUB_AGENT_ROTATION=0` 关闭轮转。
