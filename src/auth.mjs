@@ -21,7 +21,8 @@ import { readFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 
-import { PROVIDER, ICON, MAX_CONCURRENCY } from "./context.mjs"
+import { PROVIDER, ICON } from "./context.mjs"
+import { normalizeOptions } from "./options.mjs"
 import { methods } from "./hooks/methods.mjs"
 import { refreshHook } from "./hooks/refresh.mjs"
 import { loaderHook } from "./hooks/loader.mjs"
@@ -96,15 +97,16 @@ export function pluginOptions() {
 }
 
 export function authHooks(input, options = {}) {
+  const opts = normalizeOptions(options)
   return {
     provider: PROVIDER,
     icon: ICON,
-    maxConcurrency: MAX_CONCURRENCY,
+    maxConcurrency: opts.maxConcurrency,
     refreshLead: resolveRefreshLead(),
     methods: methods(),
     options: pluginOptions(),
     refresh: refreshHook(),
-    loader: loaderHook(input, options),
+    loader: loaderHook(input, { ...options, ...opts }),
     usage: usageHook(),
   }
 }

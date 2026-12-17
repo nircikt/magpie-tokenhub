@@ -17,6 +17,7 @@
 import { randomUUID } from "node:crypto"
 
 import { DEFAULT_MODEL } from "./context.mjs"
+import { estimateTokens } from "./body.mjs"
 import { classifyUpstream, isAuthCode, isRateLimit, toOpenAiError } from "./errors.mjs"
 
 const errorSignals = { isAuthCode, isRateLimit }
@@ -559,15 +560,6 @@ function pickFuller(full, piece, sent) {
 
 // ---- OpenAI 形状 -------------------------------------------------------------
 
-/** 上游不给 token 数，这里按字符估：CJK 约 1 token/字，拉丁约 4 字符/token。 */
-function estimateTokens(text) {
-  let tokens = 0
-  for (const ch of String(text ?? "")) {
-    tokens += ch.codePointAt(0) > 0x2e80 ? 1 : 0.25
-  }
-  return Math.ceil(tokens)
-}
-
 /**
  * 把上游 SSE 翻译成 OpenAI `chat.completion.chunk` 的**文本流**（ReadableStream<string>）。
  *
@@ -577,7 +569,10 @@ function estimateTokens(text) {
  * @param {any} upstreamBody 上游响应（`Response` / `ReadableStream` / 字符串都收）
  * @param {{ model?: string, includeUsage?: boolean, onAction?: (name: string) => void }} options
  */
-export function translateSse(upstreamBody, { model, includeUsage = false, onAction, idleMs = 0 } = {}) {
+export function translateSse(
+  upstreamBody,
+  { model, includeUsage = false, onAction, idleMs = 0, promptTokens = 0 } = {},
+) {
   const modelName = String(model ?? "").trim() || DEFAULT_MODEL
   const id = `chatcmpl-${randomUUID()}`
   const created = Math.floor(Date.now() / 1000)
@@ -836,7 +831,14 @@ export function translateSse(upstreamBody, { model, includeUsage = false, onActi
         push(frame({}, "stop"))
         if (includeUsage) {
           const completion = estimateTokens(state.sentContent)
-          push(usageFrame({ prompt_tokens: 0, completion_tokens: completion, total_tokens: completion }))
+          const prompt = Math.max(0, Math.floor(Number(promptTokens) || 0))
+          push(
+            usageFrame({
+              prompt_tokens: prompt,
+              completion_tokens: completion,
+              total_tokens: prompt + completion,
+            }),
+          )
         }
         push(DONE_FRAME)
         closed = true
@@ -1079,7 +1081,7 @@ export function stripAnswerEnvelope(text) {
  *
  * 与流式共用同一套帧语义（`parseDelta`），两条路径不会各自漂移。
  */
-export async function collectCompletion(upstreamBody, { model, onAction } = {}) {
+export async function collectCompletion(upstreamBody, { model, onAction, promptTokens = 0 } = {}) {
   const modelName = String(model ?? "").trim() || DEFAULT_MODEL
   const state = { sentContent: "", sentReasoning: "" }
 
@@ -1108,6 +1110,8 @@ export async function collectCompletion(upstreamBody, { model, onAction } = {}) 
   const message = { role: "assistant", content }
   if (reasoning) message.reasoning_content = reasoning
 
+  const completionTokens = estimateTokens(content)
+  const prompt = Math.max(0, Math.floor(Number(promptTokens) || 0))
   return {
     id: `chatcmpl-${randomUUID()}`,
     object: "chat.completion",
@@ -1117,5 +1121,10 @@ export async function collectCompletion(upstreamBody, { model, onAction } = {}) 
     // 把上游的 action 一起带给 loader：loader 据此设置 X-OrcaTerm-Action，
     // 客户端才知道这是「反问（ask）」还是「最终答案（completion）」
     ...(parsed?.action ? { action: parsed.action } : {}),
+    usage: {
+      prompt_tokens: prompt,
+      completion_tokens: completionTokens,
+      total_tokens: prompt + completionTokens,
+    },
   }
 }

@@ -1,6 +1,6 @@
 # magpie-tokenhub
 
-> `1.0.4` · provider id：`tokenhub` · 展示名：TokenHub
+> `1.1.0` · provider id：`tokenhub` · 展示名：TokenHub
 
 Unofficial (非官方) magpie provider plugin for Tencent Cloud TokenHub, a shared backend for OrcaTerm / SSL / CVM / Lighthouse. 9 models, WeChat sign-in, OAuth renewal, SSE translation, and four-lane rate-limit rotation. No MCP tools.
 
@@ -43,7 +43,21 @@ Models and multipliers (2026-12-15 public rate table):
 | `Hunyuan3/hy4-preview` | Hy4-preview 0.29x | 0.29x | ✓ | `256000` |
 <!-- END GENERATED:model-table -->
 
-Credits ≈ multiplier × input/output tokens. 0.00x models are currently free; limited-time free models may have daily allowances and switch to credits after they are spent. Rates and promotions change, so trust the client's live display. The usage card reads the account's `hunyuan_ai` monthly quota (shown as `used / limit 次`); actual credit consumption follows each model's multiplier. All 9 models share that quota, and upstream does not expose real token usage. 图片仅部分模型支持；currently `TokenHub/deepseek-v4.1-flash` and `TokenHub/kimi-k3`.
+Credits ≈ multiplier × input/output tokens. `0.00x` means no multiplier was reported, **not** that the model consumes no quota; all 9 models draw from the same `hunyuan_ai` monthly pool, so `free` is always false. Rates and promotions change, so trust the client's live display. The usage card reads the account's `hunyuan_ai` monthly quota (shown as `used / limit 次`); actual credit consumption follows each model's multiplier. Upstream does not expose real token usage, so token counts are estimates. 图片仅部分模型支持；currently `TokenHub/deepseek-v4.1-flash` and `TokenHub/kimi-k3`.
+
+## Plugin options
+
+Saved through `magpie plugin options tokenhub '<json>'`; `magpie.options` in `package.json` is only the editor's starting example, not a runtime default.
+
+| Key | Values | Meaning |
+|---|---|---|
+| `sessionMode` | `fresh` (default) / `reuse` | `fresh`: new cid + full transcript each request. `reuse`: same cid + only the current turn for the same `sessionID` (lane rotation is disabled in this mode). |
+| `maxConcurrency` | `1–4` | Per-account in-flight requests; default 1 because higher values have caused upstream resets. |
+| `remoteImages` | `true` (default) / `false` | Inline `http(s)` images for vision models (safe size/MIME/timeout limits, private hosts blocked). |
+| `lane` | `orcaterm` / `ssl` / `cvm` / `lighthouse` | Default lane when the model id has no agent prefix. |
+| `maxPreSendWaitMs` | `1000–60000` | If the chosen lane must wait longer locally, rotate or return 429 instead of sleeping past the host timeout. |
+
+Error codes and routing are documented in [ERROR-CODES.md](./ERROR-CODES.md).
 
 <!-- BEGIN GENERATED:upstream-table 由 scripts/check.mjs 生成，勿手改 -->
 | 项 | 值 | 常量 |

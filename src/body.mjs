@@ -31,6 +31,9 @@ const HISTORY_CLOSE = "[end of earlier conversation]"
 /** 空输入也得给点东西：上游 `input.input` 为空会直接 400/空回复。 */
 const NO_INPUT_NOTE = "(no content was given; ask briefly what is needed)"
 
+/** 单条工具结果最多保留多少字符：再长就截断，避免一次 grep 把上下文顶爆。 */
+const TOOL_RESULT_CHARS = 20_000
+
 const THINKING_BY_ID = new Map(modelSpecs().map((s) => [s.id, s.thinking]))
 
 /**
@@ -64,6 +67,20 @@ function textOf(content) {
 /** 一条 message 的字符量：只算正文，不算结构开销（估算口径，用于裁剪判定）。 */
 function charsOf(message) {
   return textOf(message?.content).length
+}
+
+/** 上游不给 token 数，这里按字符估：CJK 约 1 token/字，拉丁约 4 字符/token。 */
+export function estimateTokens(text) {
+  let tokens = 0
+  for (const ch of String(text ?? "")) {
+    tokens += ch.codePointAt(0) > 0x2e80 ? 1 : 0.25
+  }
+  return Math.ceil(tokens)
+}
+
+export function estimateMessagesTokens(messages) {
+  const list = Array.isArray(messages) ? messages : []
+  return list.reduce((n, m) => n + estimateTokens(textOf(m?.content)) + 8, 0)
 }
 
 function isSystemRole(message) {
@@ -132,6 +149,49 @@ export function trimTranscript(
   }
 }
 
+/**
+ * 按 token 预算裁剪（char 裁剪的升级版）。
+ *
+ * 上游真实限制是「有效上下文」而不是固定字符数；中英混排时字符数与 token 数差很多。
+ * 规则与 trimTranscript 一致：system 永不丢、最后一条永不丢、一次裁到 target。
+ */
+export function trimTranscriptByTokens(
+  messages,
+  { limitTokens = 50_000, targetTokens = 25_000, keepTurns = KEEP_RECENT_MESSAGES } = {},
+) {
+  const list = Array.isArray(messages) ? messages : []
+  const beforeTokens = estimateMessagesTokens(list)
+  if (beforeTokens <= limitTokens) {
+    return { messages: list, trimmed: false, dropped: 0, beforeTokens, afterTokens: beforeTokens }
+  }
+
+  const kept = list.slice()
+  let turns = kept.reduce((n, m) => n + (isSystemRole(m) ? 0 : 1), 0)
+  let afterTokens = beforeTokens
+  let dropped = 0
+  while (turns > 1 && (afterTokens > targetTokens || turns > keepTurns)) {
+    const idx = kept.findIndex((m) => !isSystemRole(m))
+    if (idx < 0) break
+    afterTokens -= estimateTokens(textOf(kept[idx]?.content)) + 8
+    kept.splice(idx, 1)
+    turns -= 1
+    dropped += 1
+  }
+  return {
+    messages: kept,
+    trimmed: dropped > 0,
+    dropped,
+    beforeTokens,
+    afterTokens: Math.max(0, afterTokens),
+  }
+}
+
+function truncateToolResult(text) {
+  const s = String(text ?? "")
+  if (s.length <= TOOL_RESULT_CHARS) return s
+  return `${s.slice(0, TOOL_RESULT_CHARS)}\n[tool result truncated: ${s.length - TOOL_RESULT_CHARS} chars omitted]`
+}
+
 const IMAGE_EXTS = {
   "image/png": "png",
   "image/jpeg": "jpg",
@@ -144,7 +204,7 @@ const IMAGE_EXTS = {
 // 真正发上游的扩展名由 extFor() 决定（上游只认 png/jpeg/webp/gif 四种）。
 
 /** 从内容块里取图片地址（data URI 与 http(s) 都认，OpenAI / Anthropic / Responses 三种写法）。 */
-function imageUrlOf(part) {
+export function imageUrlOf(part) {
   if (!part || typeof part !== "object") return ""
   if (part.type === "image_url" || part.type === "input_image") {
     if (typeof part.image_url === "string") return part.image_url
@@ -278,8 +338,9 @@ export function clampMaxTokens(value) {
  * OpenAI body → 上游 body。
  *
  * @param {any} body OpenAI 兼容请求体（`{ model, messages, ... }`）
- * @param {{ conversationId?: string, userId?: string, thinking?: boolean }} options
+ * @param {{ conversationId?: string, userId?: string, thinking?: boolean, includeHistory?: boolean }} options
  *   `thinking` 是请求级覆盖（`reasoning_effort`）；只有模型本身支持思考时才生效。
+ *   `includeHistory=false` 用于 `sessionMode:"reuse"`：服务端已有历史，只发本轮输入。
  * @returns {{
  *   conversationId: string, user: object, input: object, stream: true, emphasisPrompt: string
  * }}
@@ -288,7 +349,10 @@ export function clampMaxTokens(value) {
  *   是因为腾讯这套接口对未知字段零容忍（额度接口多一个字段就回 `property xxx should not exist`），
  *   而 `JSON.stringify` 正是 loader 发给上游的那一步 —— 不可枚举就不会多发一份。
  */
-export function toUpstreamBody(body, { conversationId, userId, thinking: thinkingOverride } = {}) {
+export function toUpstreamBody(
+  body,
+  { conversationId, userId, thinking: thinkingOverride, includeHistory = true } = {},
+) {
   const rawMessages = Array.isArray(body?.messages) ? body.messages : []
   const { messages } = trimTranscript(rawMessages)
 
@@ -302,7 +366,7 @@ export function toUpstreamBody(body, { conversationId, userId, thinking: thinkin
     if (isSystemRole(message)) continue
 
     if (role === "tool") {
-      const text = textOf(message?.content).trim()
+      const text = truncateToolResult(textOf(message?.content).trim())
       if (text) {
         const id = message?.tool_call_id ?? ""
         turns.push({ role: "user", kind: "tool", content: `[tool result ${id}]\n${text}` })
@@ -345,7 +409,7 @@ export function toUpstreamBody(body, { conversationId, userId, thinking: thinkin
   }
 
   const inputText = inputIdx >= 0 ? turns[inputIdx].content : ""
-  const history = inputIdx > 0 ? turns.slice(0, inputIdx) : []
+  const history = includeHistory && inputIdx > 0 ? turns.slice(0, inputIdx) : []
 
   const transcript = history
     .filter((t) => (t.content ?? "").trim())

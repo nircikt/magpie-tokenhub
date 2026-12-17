@@ -20,7 +20,7 @@ ok("① 版本四处一致", pkg.version && readme.includes(`\`${pkg.version}\``
   `package=${pkg.version} registry=${registry.version}`)
 
 // 2) 交付骨架齐全
-const required = ["index.mjs", "src", "tests", "scripts", "README.md", "CHANGELOG.md", "SPEC.md", "INTEGRATION.md", "LICENSE", "registry-entry.json", ".github/workflows/ci.yml"]
+const required = ["index.mjs", "src", "tests", "scripts", "README.md", "CHANGELOG.md", "SPEC.md", "INTEGRATION.md", "ERROR-CODES.md", "LICENSE", "registry-entry.json", ".github/workflows/ci.yml"]
 ok("② 交付骨架齐全", required.every((p) => existsSync(join(root, p))), required.filter((p) => !existsSync(join(root, p))).join(","))
 
 // 3) 契约字段：magpie.name / maxConcurrency / auth.methods prompts / refreshLead
@@ -37,7 +37,7 @@ const guardMin = Number(guardMatch?.[1] ?? 0)
 const mcDefault1 = /if\s*\(\s*!Number\.isFinite\(n\)\s*\|\|\s*n\s*<\s*1\s*\)\s*return\s+1\b/.test(context)
 const mcClamp4 = /return\s+Math\.min\(\s*4\s*,/.test(context)
 const mcAlias = /envAlias\(\s*"TOKENHUB_MAX_CONCURRENCY"\s*,\s*"ORCATERM_MAX_CONCURRENCY"\s*\)/.test(context)
-ok("③ magpie 契约字段", pkg.name === "magpie-tokenhub" && registry.package === "magpie-tokenhub" && registry.name === "TokenHub" && registry.providers?.includes("tokenhub") && pkg.magpie?.name === "TokenHub" && pkg.magpie?.providers?.tokenhub?.id === "tokenhub" && pkg.magpie?.maxConcurrency === 1 && /maxConcurrency:\s*MAX_CONCURRENCY/.test(auth) && /export const MAX_CONCURRENCY/.test(context) && mcDefault1 && mcClamp4 && mcAlias && leadMin > 0 && leadMin <= 90 && guardMin > leadMin && /type:\s*"api"[\s\S]*?prompts:/.test(methods) && /type:\s*"password"/.test(methods),
+ok("③ magpie 契约字段", pkg.name === "magpie-tokenhub" && registry.package === "magpie-tokenhub" && registry.name === "TokenHub" && registry.providers?.includes("tokenhub") && pkg.magpie?.name === "TokenHub" && pkg.magpie?.providers?.tokenhub?.id === "tokenhub" && pkg.magpie?.maxConcurrency === 1 && /maxConcurrency:\s*opts\.maxConcurrency/.test(auth) && /normalizeOptions\(options\)/.test(auth) && /export const MAX_CONCURRENCY/.test(context) && mcDefault1 && mcClamp4 && mcAlias && leadMin > 0 && leadMin <= 90 && guardMin > leadMin && /type:\s*"api"[\s\S]*?prompts:/.test(methods) && /type:\s*"password"/.test(methods),
   // 并发只有一处真相：package.json 声明默认值 1（静态），auth 读 context.MAX_CONCURRENCY（默认 1，env 可放开到 4）
   `lead=${leadMin}min guard=${guardMin}min（guard 必须 > lead，否则到点那次会被自己的新鲜度短路）; maxConcurrency package=${pkg.magpie?.maxConcurrency} auth=MAX_CONCURRENCY（默认1=${mcDefault1} 上界4=${mcClamp4} 旧名回退=${mcAlias}）; cookie prompt=${/type:\s*"password"/.test(methods)}`)
 

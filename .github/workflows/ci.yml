@@ -45,5 +45,11 @@ jobs:
       - name: 插件自检
         run: node scripts/check.mjs
 
+      - name: 发布门
+        run: node scripts/verify-release.mjs
+
+      - name: 宿主契约门（无 magpie 时自动跳过）
+        run: node scripts/check-host.mjs
+
       - name: 单元测试
         run: node --test --test-force-exit

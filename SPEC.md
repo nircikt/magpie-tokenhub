@@ -277,6 +277,26 @@ export function refreshHook()   // async (creds) => creds（返回**合并**后�
 export function usageHook()   // async (creds) => [{ name:"AI 问答", used, remaining, limit, unit:"次" }]
 ```
 
+### src/options.mjs
+```js
+export function normalizeOptions(raw = {}) // → { sessionMode, maxConcurrency, remoteImages, lane, maxPreSendWaitMs }
+```
+`magpie.options` 只是编辑器示例；运行时以 `authHooks(input, options)` 的 `options` 为准。
+
+### src/images.mjs
+```js
+export async function inlineRemoteImages(messages, { fetchImpl, budgetMs })
+```
+只对视觉模型调用；png/jpeg/webp/gif、单张 10MB、最多 10 张、总量 50MB；
+localhost/私网/链路本地地址直接跳过，失败保留原 URL。
+
+### 会话与预算
+- `sessionMode:"fresh"`（默认）：每次新 cid + 全量 transcript。
+- `sessionMode:"reuse"`：同 `sessionID` 复用 cid、只发本轮输入；此模式禁用换道。
+- 上下文优先用 `trimTranscriptByTokens()`（最多 50k token，target 一半），char 阈值兜底；
+  单条工具结果超过 20k 字符截断。
+- usage 帧与聚合 completion 都带估算的 `prompt_tokens` / `completion_tokens` / `total_tokens`。
+
 ### src/hooks/config.mjs / models.mjs
 ```js
 export function configHook()   // async (cfg) => void（只补缺，用户改过的优先）

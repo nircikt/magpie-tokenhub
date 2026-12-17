@@ -1,3 +1,40 @@
+## 1.1.0 — 2026-12-18
+
+**三档优化：会话/上下文、协议/错误、工程/可观测性**
+
+### 会话与上下文
+
+1. **`sessionMode` 开关**：`fresh`（默认，新 cid + 全量 transcript）/ `reuse`（同 cid +
+   只发本轮输入，依赖上游 `sseresume=true`）。`reuse` 模式禁用换道，避免新车道没有上下文。
+2. **token 预算裁剪**：`trimTranscriptByTokens()` 按 CJK/拉丁估算 token，一次裁到 target；
+   char 阈值保留为兜底。工具结果超过 20k 字符自动截断并标注。
+3. **system 只发一份**（1.0.4 已做），transcript 与 emphasisPrompt 的分工固定。
+
+### 协议与错误
+
+4. **远程图片内联**：视觉模型上的 `http(s)` 图片按下述边界下载并转 data URI：
+   png/jpeg/webp/gif、单张 10MB、10 张、总量 50MB、单张 6s/整体 10s；localhost/私网/
+   链路本地地址直接跳过。失败保留原 URL，提示词里有明确占位。
+5. **usage 估算**：流式 usage 帧与聚合 completion 都带 `prompt_tokens`（按消息估算）、
+   `completion_tokens`、`total_tokens`。
+6. **错误码文档化**：新增 `ERROR-CODES.md`，把 401/429/quota/超时/RST/499 等归一表写清。
+7. **思考开关**：`reasoning_effort` / `reasoning.enabled` 折成布尔 `enableThinking`。
+
+### 工程与可观测性
+
+8. **运行时插件选项**：`sessionMode` / `maxConcurrency` / `remoteImages` / `lane` /
+   `maxPreSendWaitMs` 通过 `magpie plugin options` 读写；`magpie.options` 仅作编辑器示例。
+9. **宿主契约门**：新增 `scripts/check-host.mjs`，校验 `magpie --version` 与
+   `plugin options` / `model api` / `gateway-key concurrency` 等 CLI 面；无 magpie 时自动跳过。
+10. **CI**：发布门 + 宿主契约门加入 Node 22/24 × Windows/Linux 矩阵。
+
+### 验证
+
+- `node --test --test-force-exit` → **325 通过 / 0 失败**
+- `node scripts/check.mjs` → **98 通过 / 0 警告 / 0 失败**
+- `node scripts/verify-release.mjs` → **7/7**
+- `node scripts/check-host.mjs` → 通过（magpie 0.1.6649）
+
 ## 1.0.4 — 2026-12-18
 
 **删除工具桥 + 协议/架构审计项收口**

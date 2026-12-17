@@ -514,9 +514,9 @@ if (ctxSrc !== null) {
     const authSrc = readText(join(ROOT, "src/auth.mjs"))
     if (authSrc !== null) {
       const clean = stripAllComments(authSrc)
-      ok(/maxConcurrency:\s*MAX_CONCURRENCY\b/.test(clean) && /import\s*\{[^}]*\bMAX_CONCURRENCY\b[^}]*\}\s*from\s*["']\.\/context\.mjs["']/.test(clean),
-        "auth.maxConcurrency 读 context.MAX_CONCURRENCY（并发只有一处真相）",
-        "auth.mjs 里必须 `import { MAX_CONCURRENCY } from \"./context.mjs\"` 并写 `maxConcurrency: MAX_CONCURRENCY`")
+      ok(/maxConcurrency:\s*opts\.maxConcurrency\b/.test(clean) && /normalizeOptions\(options\)/.test(clean),
+        "auth.maxConcurrency 读 options 规范化结果（默认仍回退 context.MAX_CONCURRENCY）",
+        "auth.mjs 里必须 `const opts = normalizeOptions(options)` 并写 `maxConcurrency: opts.maxConcurrency`")
     }
   }
 } else {

@@ -325,8 +325,11 @@ test("package.json 的 magpie 元数据与源码一致", () => {
   assert.equal(PKG.magpie.name, PROVIDER_NAME, "卡片标题必须和 PROVIDER_NAME 一致")
   assert.ok(String(PKG.magpie.icon).startsWith("data:"), "magpie.icon 必须是 data URI")
   assert.equal(typeof PKG.magpie.maxConcurrency, "number")
-  // 模型数 = 9 是 check.mjs 的硬断言，这里先卡住
-  assert.equal(Object.keys(PKG.magpie.options ?? {}).length, 0)
+  // 运行时开关：sessionMode / maxConcurrency / remoteImages / lane / maxPreSendWaitMs
+  const optionKeys = Object.keys(PKG.magpie.options ?? {})
+  for (const key of ["sessionMode", "maxConcurrency", "remoteImages", "lane", "maxPreSendWaitMs"]) {
+    assert.ok(optionKeys.includes(key), `magpie.options 缺少 ${key}`)
+  }
   assert.equal(modelSpecs().length, 9)
 })
 

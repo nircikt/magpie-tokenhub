@@ -63,10 +63,20 @@ import {
   MIN_REQUEST_INTERVAL_MS,
   canonicalModelId,
   chatUrlFor,
+  declaredContext,
+  modelSpecs,
   newConversationId,
   splitAgentModel,
 } from "../context.mjs"
-import { toUpstreamBody, trimTranscript } from "../body.mjs"
+import {
+  estimateMessagesTokens,
+  estimateTokens,
+  supportsImages,
+  toUpstreamBody,
+  trimTranscript,
+  trimTranscriptByTokens,
+} from "../body.mjs"
+import { inlineRemoteImages } from "../images.mjs"
 import { collectCompletion, translateSse } from "../wire.mjs"
 import {
   classifyUpstream,
@@ -99,6 +109,9 @@ const PENALTY_MS = 60_000
  * 全部道都超预算时立刻回 429 + Retry-After，让宿主/用户决定何时重试。
  */
 const MAX_PRE_SEND_WAIT_MS = 12_000
+
+/** `sessionMode:"reuse"` 的会话表上限（fresh 模式完全不使用） */
+const SESSION_CAP = 64
 
 /**
  * 从 HTTP 响应头 / 429 错误体里取上游权威的 Retry-After（秒）。
@@ -409,7 +422,7 @@ function thinkingOverrideOf(body) {
  *
  * 纯函数（不碰网络、不碰凭据），测试直接打这里。
  */
-export function prepareChat(args = {}) {
+export function prepareChat(args = {}, { defaultAgent = DEFAULT_AGENT } = {}) {
   const body = { ...(args && typeof args === "object" ? args : {}) }
 
   // 模型归一：别名 / 展示名 / 裸 id → wire id（未知原样，别拦上游新模型）
@@ -428,10 +441,24 @@ export function prepareChat(args = {}) {
     if (Number.isFinite(n) && n > MAX_TOKENS_CAP) body[key] = MAX_TOKENS_CAP
   }
 
-  // 超 20 万字符先裁最老轮次：上游有效上下文 ~200k 字符，超了会丢中间或直接失败
+  // 上下文裁剪：优先按 token 预算（中英混排时字符数不可靠），char 阈值作为兜底。
+  // 上游有效上下文约 200k 字符；这里取模型声明窗口的一半，最多 50k token，
+  // 一次裁到一半（target），避免每个请求都重新裁。
   const messages = Array.isArray(body.messages) ? body.messages : []
   let dropped = 0
-  if (transcriptChars(messages) > CONTEXT_CHARS_LIMIT) {
+  const spec = modelSpecs().find((s) => s.id === model)
+  const limitTokens = Math.min(50_000, Math.max(8_000, Math.floor(declaredContext(spec ?? {}) / 2)))
+  if (estimateMessagesTokens(messages) > limitTokens) {
+    const trimmed = trimTranscriptByTokens(messages, {
+      limitTokens,
+      targetTokens: Math.max(4_000, Math.floor(limitTokens / 2)),
+      keepTurns: 8,
+    })
+    if (Array.isArray(trimmed?.messages)) {
+      body.messages = trimmed.messages
+      dropped = Number(trimmed.dropped) || 0
+    }
+  } else if (transcriptChars(messages) > CONTEXT_CHARS_LIMIT) {
     const trimmed = trimTranscript(messages, { limitChars: CONTEXT_CHARS_LIMIT, keepTurns: 8 })
     if (Array.isArray(trimmed?.messages)) {
       body.messages = trimmed.messages
@@ -443,7 +470,7 @@ export function prepareChat(args = {}) {
     model,
     // 本次请求首选的 agent：显式前缀优先，没写就用默认（DEFAULT_AGENT）。
     // 轮转时 loader 会在这个基础上按 AGENTS 顺序换道，见 handleChat。
-    agent: AGENTS.includes(agent) ? agent : DEFAULT_AGENT,
+    agent: AGENTS.includes(agent) ? agent : defaultAgent,
     pinned: Boolean(agent), // 用户显式写了 agent 前缀 → 不再自动轮转（尊重指定）
     body,
     dropped,
@@ -454,11 +481,12 @@ export function prepareChat(args = {}) {
 }
 
 /** 归一请求体 → 上游请求体（system 走 emphasisPrompt，见 INTEGRATION §1.2）*/
-function buildUpstream(prepared, conversationId, cred) {
+function buildUpstream(prepared, conversationId, cred, includeHistory = true) {
   const upstream = toUpstreamBody(prepared.body, {
     conversationId,
     userId: String(cred?.identity ?? ""),
     thinking: prepared.thinking,
+    includeHistory,
   })
   const out = upstream && typeof upstream === "object" ? upstream : {}
 
@@ -472,6 +500,21 @@ function buildUpstream(prepared, conversationId, cred) {
   if (!out.input || typeof out.input !== "object") out.input = {}
   if (typeof out.input.id !== "string" || out.input.id.trim() === "") out.input.id = randomUUID()
   return out
+}
+
+/** `sessionMode:"reuse"`：同一账号 + 会话 + 车道复用 cid；没有 sessionID 时退化为 fresh。 */
+function sessionFor(sessions, key, sessionId, agent) {
+  const mapKey = `${key}:${String(sessionId ?? "").trim()}:${agent}`
+  let session = sessions.get(mapKey)
+  if (!session) {
+    if (sessions.size >= SESSION_CAP) {
+      const oldest = sessions.keys().next()
+      if (!oldest.done) sessions.delete(oldest.value)
+    }
+    session = { conversationId: newConversationId(agent) }
+    sessions.set(mapKey, session)
+  }
+  return session
 }
 
 // ── 响应分流 ─────────────────────────────────────────────────────────
@@ -1074,7 +1117,12 @@ async function handleChat(args, creds, state) {
     return errorResponse(401, SIGN_IN_HINT, { code: "sign_in_required", signIn: "expired" })
   }
 
-  const prepared = prepareChat(body)
+  let prepared = prepareChat(body, { defaultAgent: state.defaultAgent })
+  // 远程图片只在视觉模型上处理；失败/私网/超限会保留原 URL（body 里有明确占位）。
+  if (state.remoteImages && supportsImages(prepared.model)) {
+    const messages = await inlineRemoteImages(prepared.body.messages)
+    if (messages !== prepared.body.messages) prepared = { ...prepared, body: { ...prepared.body, messages } }
+  }
   return rotateOverAgents(body, cred, prepared, state)
 }
 
@@ -1092,7 +1140,8 @@ async function handleChat(args, creds, state) {
  */
 async function rotateOverAgents(body, cred, prepared, state) {
   const base = [prepared.agent, ...AGENTS.filter((a) => a !== prepared.agent)]
-  const canRotate = rotationEnabled() && !prepared.pinned && base.length > 1
+  // reuse 模式复用服务端历史，换道会造成新车道没有上下文；因此只在 fresh 模式轮转。
+  const canRotate = rotationEnabled() && !prepared.pinned && state.sessionMode !== "reuse" && base.length > 1
   const tried = []
   let last = null
 
@@ -1222,9 +1271,14 @@ function earliestCooldownSec(state, cred, lanes = AGENTS) {
  */
 async function sendOnce(body, cred, prepared, state, agent) {
   const lane = laneKeyOf(cred.key, agent)
-  // 每次请求一个新 cid：历史已经完整写进 transcript，复用 cid 只会让上游再叠一份
-  // 服务端历史（`sseresume=true`），第 2 轮起上下文会重复。见 context.mjs 的说明。
-  const upstream = buildUpstream(prepared, newConversationId(agent), cred)
+  // fresh（默认）：每次新 cid + 全量 transcript，避免上游再叠一份服务端历史。
+  // reuse（实验）：复用 cid + 只发本轮输入，依赖上游 `sseresume=true` 的会话记忆。
+  const sessionId = String(body?.sessionID ?? body?.session_id ?? "").trim()
+  const reuse = state.sessionMode === "reuse" && sessionId
+  const conversationId = reuse
+    ? sessionFor(state.sessions, cred.key, sessionId, agent).conversationId
+    : newConversationId(agent)
+  const upstream = buildUpstream(prepared, conversationId, cred, !reuse)
 
   const headers = {
     accept: "text/event-stream",
@@ -1248,7 +1302,8 @@ async function sendOnce(body, cred, prepared, state, agent) {
   if (state.minIntervalMs > 0) {
     // 先查这条道还要等多久：超过宿主耐心就不要在本地睡，交给轮换/终局 429。
     const waitMs = Number(safeCall(() => state.pacer.eligibleIn(lane), 0))
-    if (Number.isFinite(waitMs) && waitMs > MAX_PRE_SEND_WAIT_MS) {
+    const maxWait = Number.isFinite(Number(state.maxPreSendWaitMs)) ? Number(state.maxPreSendWaitMs) : MAX_PRE_SEND_WAIT_MS
+    if (Number.isFinite(waitMs) && waitMs > maxWait) {
       return {
         [ROTATE]: true,
         deferred: true,
@@ -1383,6 +1438,7 @@ async function sendOnce(body, cred, prepared, state, agent) {
   const slowBody = peeked.timedOut === true && !String(peeked.head ?? "").trim()
   const kind = slowBody ? "sse" : headKind(peeked.head) // "undecided" 已在 peekBody 内读完，正常不会出现
   const onRateLimit = () => penalizeLane(state, cred, agent)
+  const promptTokens = estimateMessagesTokens(prepared.body.messages)
 
   if (kind === "empty") {
     return errorResponse(502, "TokenHub 返回了空响应（不是 SSE 流）。可能是上游故障或凭据被静默拒绝。", {
@@ -1504,7 +1560,8 @@ async function sendOnce(body, cred, prepared, state, agent) {
       sse = translateSse(upstreamResponse, {
         model: prepared.model,
         includeUsage: prepared.includeUsage,
-        idleMs: idleMs(),
+        idleMs: state.idleMs,
+        promptTokens,
       })
     } catch (err) {
       return errorResponse(502, redactUrl(`翻译上游 SSE 失败：${err?.message ?? err}`), { code: "wire_error" })
@@ -1523,7 +1580,7 @@ async function sendOnce(body, cred, prepared, state, agent) {
 
   let completion
   try {
-    completion = await collectCompletion(upstreamResponse, { model: prepared.model })
+    completion = await collectCompletion(upstreamResponse, { model: prepared.model, promptTokens })
   } catch (err) {
     if (signal?.aborted) return errorResponse(499, "客户端已取消这次请求。", { code: "client_closed" })
     // collectCompletion 在「空流 / 只有结束标记 / 流里 [ERROR]」时会带 statusCode 抛出来，
@@ -1603,6 +1660,14 @@ export function loaderHook(input = {}, options = {}) {
   const state = {
     minIntervalMs,
     pacer: createPacer({ minIntervalMs, penaltyMs: PENALTY_MS }),
+    sessionMode: options.sessionMode === "reuse" ? "reuse" : "fresh",
+    sessions: new Map(),
+    remoteImages: options.remoteImages !== false,
+    defaultAgent: AGENTS.includes(String(options.lane ?? "").toLowerCase())
+      ? String(options.lane).toLowerCase()
+      : DEFAULT_AGENT,
+    maxPreSendWaitMs: Number(options.maxPreSendWaitMs) || MAX_PRE_SEND_WAIT_MS,
+    idleMs: Number(options.idleMs) > 0 ? Number(options.idleMs) : idleMs(),
   }
 
   return async (getAuth) => {
