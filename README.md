@@ -1,6 +1,6 @@
 # magpie-tokenhub
 
-> `1.2.0` · provider id：`tokenhub` · 展示名：TokenHub
+> `1.3.0` · provider id：`tokenhub` · 展示名：TokenHub
 
 Unofficial (非官方) magpie provider plugin for Tencent Cloud TokenHub, a shared backend for OrcaTerm / SSL / CVM / Lighthouse. 9 models, WeChat sign-in, OAuth renewal, SSE translation, and four-lane rate-limit rotation. No MCP tools.
 
@@ -55,9 +55,12 @@ Saved through `magpie plugin options tokenhub '<json>'`; `magpie.options` in `pa
 | `maxConcurrency` | `1–8` | Per-account in-flight requests; default 4. Measured: 8 concurrent stable, 12 concurrent still only 10 succeed (account-level rate window). |
 | `remoteImages` | `true` (default) / `false` | Inline `http(s)` images for vision models (safe size/MIME/timeout limits, private hosts blocked). |
 | `lane` | `orcaterm` / `ssl` / `cvm` / `lighthouse` | Default lane when the model id has no agent prefix. |
+| `transportPrefer` | `""` / `direct` / `proxy` | Force direct or proxy before the sticky/auto choice; empty keeps automatic. |
 | `maxPreSendWaitMs` | `1000–60000` | If the chosen lane must wait longer locally, rotate or return 429 instead of sleeping past the host timeout. |
 
 Error codes and routing are documented in [ERROR-CODES.md](./ERROR-CODES.md).
+
+Rate cooldowns are persisted in `$TOKENHUB_STATE_DIR/rate-cooldowns.json` (or `~/.magpie-tokenhub`) as hashed account keys, so a host restart does not immediately hit 429 again. Remote image loading resolves DNS and rejects private/link-local addresses, and follows redirects manually with the same check. The usage card warns at 80% / 95% of the monthly pool.
 
 <!-- BEGIN GENERATED:upstream-table 由 scripts/check.mjs 生成，勿手改 -->
 | 项 | 值 | 常量 |
@@ -81,7 +84,7 @@ Upstream errors are carried in HTTP 200 bodies: `NEED_UIN_AND_SKEY`, `VERIFY_SKE
 
 Known limits: `temperature`, `top_p`, `stop`, `seed`, `response_format`, `presence_penalty` and `frequency_penalty` are ignored — upstream accepts only its own strict schema. Thinking follows the model table; `reasoning_effort` / `reasoning.enabled` can only turn the upstream boolean on or off, not select a level. Only 9 models are exposed, and the host may keep some of them unpicked until you expose them with `magpie provider models tokenhub +<model>`.
 
-Optional environment variables use `TOKENHUB_*`; the old `ORCATERM_*` names still work: `TOKENHUB_AGENT` / `ORCATERM_AGENT`, `TOKENHUB_AGENT_ROTATION` / `ORCATERM_AGENT_ROTATION`, `TOKENHUB_MAX_CONCURRENCY` / `ORCATERM_MAX_CONCURRENCY`, `TOKENHUB_MIN_INTERVAL_MS` / `ORCATERM_MIN_INTERVAL_MS`, `TOKENHUB_HEAD_DEADLINE_MS` / `ORCATERM_HEAD_DEADLINE_MS` (also `TOKENHUB_HEAD_TIMEOUT_MS`), `TOKENHUB_FIRST_FRAME_DEADLINE_MS` / `ORCATERM_FIRST_FRAME_DEADLINE_MS`, `TOKENHUB_IDLE_MS` / `ORCATERM_IDLE_MS`, `TOKENHUB_CONTEXT_TOKENS` / `ORCATERM_CONTEXT_TOKENS`, `TOKENHUB_TRIM_CHARS` / `ORCATERM_TRIM_CHARS`, `TOKENHUB_TRANSPORT` / `ORCATERM_TRANSPORT`, `TOKENHUB_DIRECT_FETCH` / `ORCATERM_DIRECT_FETCH`, `TOKENHUB_STATE_DIR` / `ORCATERM_STATE_DIR`, `TOKENHUB_REFRESH_LEAD_MS` / `ORCATERM_REFRESH_LEAD_MS`, `TOKENHUB_LOGIN_MODE` / `ORCATERM_LOGIN_MODE`, `TOKENHUB_DEBUG_FILE` / `ORCATERM_DEBUG_FILE`, `TOKENHUB_LOGIN_DEBUG_FILE` / `ORCATERM_LOGIN_DEBUG_FILE`. Full details are in [SPEC.md](./SPEC.md).
+Optional environment variables use `TOKENHUB_*`; the old `ORCATERM_*` names still work: `TOKENHUB_AGENT` / `ORCATERM_AGENT`, `TOKENHUB_AGENT_ROTATION` / `ORCATERM_AGENT_ROTATION`, `TOKENHUB_MAX_CONCURRENCY` / `ORCATERM_MAX_CONCURRENCY`, `TOKENHUB_MIN_INTERVAL_MS` / `ORCATERM_MIN_INTERVAL_MS`, `TOKENHUB_HEAD_DEADLINE_MS` / `ORCATERM_HEAD_DEADLINE_MS` (also `TOKENHUB_HEAD_TIMEOUT_MS`), `TOKENHUB_FIRST_FRAME_DEADLINE_MS` / `ORCATERM_FIRST_FRAME_DEADLINE_MS`, `TOKENHUB_IDLE_MS` / `ORCATERM_IDLE_MS`, `TOKENHUB_CONTEXT_TOKENS` / `ORCATERM_CONTEXT_TOKENS`, `TOKENHUB_TRIM_CHARS` / `ORCATERM_TRIM_CHARS`, `TOKENHUB_TRANSPORT` / `ORCATERM_TRANSPORT`, `TOKENHUB_DIRECT_FETCH` / `ORCATERM_DIRECT_FETCH`, `TOKENHUB_STATE_DIR` / `ORCATERM_STATE_DIR`, `TOKENHUB_RATE_STATE` (set `0` to disable cooldown persistence), `TOKENHUB_REFRESH_LEAD_MS` / `ORCATERM_REFRESH_LEAD_MS`, `TOKENHUB_LOGIN_MODE` / `ORCATERM_LOGIN_MODE`, `TOKENHUB_DEBUG_FILE` / `ORCATERM_DEBUG_FILE`, `TOKENHUB_LOGIN_DEBUG_FILE` / `ORCATERM_LOGIN_DEBUG_FILE`. Full details are in [SPEC.md](./SPEC.md).
 
 Development: `node scripts/check.mjs && node --test --test-force-exit`. After changing model or endpoint constants, run `node scripts/check.mjs --write` to refresh the generated tables.
 

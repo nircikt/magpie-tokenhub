@@ -571,7 +571,7 @@ function pickFuller(full, piece, sent) {
  */
 export function translateSse(
   upstreamBody,
-  { model, includeUsage = false, onAction, idleMs = 0, promptTokens = 0 } = {},
+  { model, includeUsage = false, onAction, idleMs = 0, promptTokens = 0, emitReasoning = true } = {},
 ) {
   const modelName = String(model ?? "").trim() || DEFAULT_MODEL
   const id = `chatcmpl-${randomUUID()}`
@@ -753,7 +753,7 @@ export function translateSse(
           upstreamBody,
           (obj) => {
             const delta = parseDelta(obj, state)
-            if (delta.reasoning) {
+            if (delta.reasoning && emitReasoning) {
               push(frame({ reasoning_content: delta.reasoning }))
               emittedVisible = true
             }
@@ -803,13 +803,13 @@ export function translateSse(
           ? parsed.text || state.sentContent
           : stripAnswerEnvelope(state.sentContent ?? "")
         // 信封里的 thinking 当思考补发：上游把思考放在信封字段里，不走 reasoningContent
-        if (parsed?.reasoning && parsed.reasoning !== state.sentReasoning) {
+        if (emitReasoning && parsed?.reasoning && parsed.reasoning !== state.sentReasoning) {
           push(frame({ reasoning_content: parsed.reasoning }))
           state.sentReasoning = parsed.reasoning
         }
         // 只有思考没有正文：把思考当正文补发。否则客户端显示一个空白回答，
         // 而用户看到的「模型没说话」其实只是它想完了没说。
-        if (!finalText.trim() && state.sentReasoning) finalText = state.sentReasoning
+        if (emitReasoning && !finalText.trim() && state.sentReasoning) finalText = state.sentReasoning
         // 收尾同样按「已发文本是否是新正文的前缀」判断，避免改写后用长度切出错位片段
         if (!finalText.startsWith(emittedText)) {
           if (finalText) push(frame({ content: finalText }))
@@ -1081,7 +1081,10 @@ export function stripAnswerEnvelope(text) {
  *
  * 与流式共用同一套帧语义（`parseDelta`），两条路径不会各自漂移。
  */
-export async function collectCompletion(upstreamBody, { model, onAction, promptTokens = 0 } = {}) {
+export async function collectCompletion(
+  upstreamBody,
+  { model, onAction, promptTokens = 0, emitReasoning = true } = {},
+) {
   const modelName = String(model ?? "").trim() || DEFAULT_MODEL
   const state = { sentContent: "", sentReasoning: "" }
 
@@ -1092,7 +1095,7 @@ export async function collectCompletion(upstreamBody, { model, onAction, promptT
 
   let content = state.sentContent
   let reasoning = state.sentReasoning
-  if (!content && reasoning) content = reasoning
+  if (!content && reasoning && emitReasoning) content = reasoning
   // 上游常把答案包进自己的动作信封：
   //   {"action":"completion","taskCompletion":"…"}       ← 直接答案
   //   {"action":"ask","question":"…","options":[…]}}     ← 任务型请求的反问（无 taskCompletion）
@@ -1108,7 +1111,7 @@ export async function collectCompletion(upstreamBody, { model, onAction, promptT
   if (!String(content).trim()) throw emptyFailure("上游返回了空回复（有数据帧但没有正文）")
 
   const message = { role: "assistant", content }
-  if (reasoning) message.reasoning_content = reasoning
+  if (reasoning && emitReasoning) message.reasoning_content = reasoning
 
   const completionTokens = estimateTokens(content)
   const prompt = Math.max(0, Math.floor(Number(promptTokens) || 0))

@@ -7,6 +7,9 @@
 
 import { afterEach, test } from "node:test"
 import assert from "node:assert/strict"
+import { existsSync, mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 
 import {
   estimateMessagesTokens,
@@ -39,6 +42,9 @@ test("normalizeOptions：默认 fresh / 并发夹紧 / lane 回退 / remoteImage
   assert.equal(normalizeOptions({ lane: "ssl" }).lane, "ssl")
   assert.equal(normalizeOptions({ lane: "nope" }).lane, "orcaterm")
   assert.equal(normalizeOptions({ remoteImages: false }).remoteImages, false)
+  assert.equal(normalizeOptions({ transportPrefer: "direct" }).transportPrefer, "direct")
+  assert.equal(normalizeOptions({ transportPrefer: "proxy" }).transportPrefer, "proxy")
+  assert.equal(normalizeOptions({ transportPrefer: "nope" }).transportPrefer, "")
 })
 
 test("includeHistory=false：reuse 模式只发本轮输入", () => {
@@ -90,10 +96,41 @@ test("远程图片：合法 http 图片内联成 data URI；私网地址不拉�
       ],
     },
   ]
-  await inlineRemoteImages(messages, { fetchImpl })
+  await inlineRemoteImages(messages, {
+    fetchImpl,
+    lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+  })
   assert.match(messages[0].content[1].image_url.url, /^data:image\/png;base64,/)
   assert.equal(messages[0].content[2].image_url.url, "http://127.0.0.1/secret.png")
   assert.deepEqual(seen, ["https://example.com/a.png"])
+})
+
+test("远程图片：DNS 解析到私网也不拉取（防 DNS rebinding）", async () => {
+  let called = 0
+  const messages = [{ role: "user", content: [{ type: "image_url", image_url: { url: "https://evil.example/x.png" } }] }]
+  await inlineRemoteImages(messages, {
+    fetchImpl: async () => {
+      called += 1
+      return new Response(PNG, { status: 200, headers: { "content-type": "image/png" } })
+    },
+    lookup: async () => [{ address: "127.0.0.1", family: 4 }],
+  })
+  assert.equal(called, 0)
+  assert.equal(messages[0].content[0].image_url.url, "https://evil.example/x.png")
+})
+
+test("远程图片：302 跳到私网不跟随", async () => {
+  let called = 0
+  const messages = [{ role: "user", content: [{ type: "image_url", image_url: { url: "https://example.com/redir.png" } }] }]
+  await inlineRemoteImages(messages, {
+    fetchImpl: async () => {
+      called += 1
+      return new Response("", { status: 302, headers: { location: "http://127.0.0.1/secret.png" } })
+    },
+    lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+  })
+  assert.equal(called, 1)
+  assert.equal(messages[0].content[0].image_url.url, "https://example.com/redir.png")
 })
 
 test("loader reuse：同 sessionID 复用 cid 且第二轮不带历史；fresh 每次新 cid", async () => {
@@ -153,4 +190,69 @@ test("usage：流式与聚合都带估算的 prompt_tokens", async () => {
   const completion = await collectCompletion(sse(text), { model: "glm", promptTokens: 7 })
   assert.equal(completion.usage.prompt_tokens, 7)
   assert.ok(estimateTokens("hello") > 0)
+})
+
+test("冷却持久化：429 后新 loader 仍然直接 429，不再打上游", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "tokenhub-rate-"))
+  process.env.TOKENHUB_STATE_DIR = dir
+  process.env.TOKENHUB_RATE_STATE = "1"
+  try {
+    let calls = 0
+    __setHttpFetchForTest(async () => {
+      calls += 1
+      return new Response(JSON.stringify({ code: 429, message: "busy" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      })
+    })
+    const send = async () => {
+      const built = await loaderHook({}, { minIntervalMs: 0 })(async () => AUTH)
+      const res = await built.fetch("https://x/v1/chat/completions", {
+        method: "POST",
+        body: JSON.stringify({ model: "glm", stream: true, messages: [{ role: "user", content: "hi" }] }),
+      })
+      await res.text()
+      return res.status
+    }
+    assert.equal(await send(), 429)
+    assert.equal(calls, 1)
+    assert.ok(existsSync(join(dir, "rate-cooldowns.json")))
+    assert.equal(await send(), 429)
+    assert.equal(calls, 1, "第二个 loader 应从磁盘恢复冷却，不再出网")
+  } finally {
+    delete process.env.TOKENHUB_STATE_DIR
+    delete process.env.TOKENHUB_RATE_STATE
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("多账号隔离：A 号 429 冷却不影响 B 号", async () => {
+  delete process.env.TOKENHUB_STATE_DIR
+  delete process.env.TOKENHUB_RATE_STATE
+  let calls = 0
+  __setHttpFetchForTest(async () => {
+    calls += 1
+    return calls === 1
+      ? new Response(JSON.stringify({ code: 429, message: "busy" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        })
+      : sse('data: {"content":"ok"}\n\ndata: [DONE]\n\n')
+  })
+  const a = { ...AUTH, access: "uin=1; skey=a", metadata: { kind: "cookie", uin: "1", skey: "a" }, uid: "a" }
+  const b = { ...AUTH, access: "uin=2; skey=b", metadata: { kind: "cookie", uin: "2", skey: "b" }, uid: "b" }
+  let current = a
+  const built = await loaderHook({}, { minIntervalMs: 0 })(async () => current)
+  const send = async () => {
+    const res = await built.fetch("https://x/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ model: "glm", stream: true, messages: [{ role: "user", content: "hi" }] }),
+    })
+    await res.text()
+    return res.status
+  }
+  assert.equal(await send(), 429)
+  current = b
+  assert.equal(await send(), 200)
+  assert.equal(calls, 2, "B 号不能因为 A 号冷却而短路")
 })

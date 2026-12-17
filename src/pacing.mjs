@@ -217,5 +217,17 @@ export function createPacer({
       const lane = laneOf(key)
       return refill(lane) < lane.coolUntil
     },
+
+    /** 从持久化状态恢复账号冷却（重启后不立刻再撞 429）。 */
+    setCooldown(key, until) {
+      const at = Number(until)
+      if (!Number.isFinite(at)) return
+      const lane = laneOf(key)
+      const t = clock()
+      if (at <= t) return
+      if (at > lane.coolUntil) lane.coolUntil = at
+      lane.tokens = 0
+      lane.at = t
+    },
   }
 }

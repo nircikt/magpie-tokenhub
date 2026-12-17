@@ -110,6 +110,13 @@ export async function directFetch(input, init) {
 const DIRECT_HTTPS_AGENT = new https.Agent({ keepAlive: true, maxSockets: 8 })
 const DIRECT_HTTP_AGENT = new http.Agent({ keepAlive: true, maxSockets: 8 })
 
+/** 空串 = auto（沿用旧逻辑）；"direct" / "proxy" 由插件选项覆盖。 */
+let transportPreference = ""
+export function setTransportPreference(value) {
+  const v = String(value ?? "").trim().toLowerCase()
+  transportPreference = v === "direct" || v === "proxy" ? v : ""
+}
+
 /** 传输通道开关：默认 "https"（node:https 直连）；显式设 "fetch" 回退 directFetch */
 export function directTransport() {
   const t = String(envAny("TRANSPORT") ?? "").trim().toLowerCase()
@@ -685,7 +692,7 @@ export async function httpFetch(input, init = {}) {
     const s0 = readState()
     const sticky0 = Number(s0.until) > Date.now() ? s0.prefer : ""
     // 有代理 env 时优先代理：宿主里只有代理能解析 DNS（见上方 2026-12-02 实测注释）
-    const prefer0 = sticky0 || (hasProxyEnv() ? "proxy" : "direct")
+    const prefer0 = transportPreference || sticky0 || (hasProxyEnv() ? "proxy" : "direct")
     const order0 = prefer0 === "proxy" ? ["proxy", "direct"] : ["direct", "proxy"]
     let lastErr = null
     for (const via of order0) {
@@ -735,7 +742,7 @@ export async function httpFetch(input, init = {}) {
   const s = readState()
   const sticky = Number(s.until) > Date.now() ? s.prefer : ""
   // 直连能解析（DoH 缓存）时它比代理快 3 倍；只有直连确实挂过才用代理
-  const first = sticky || "direct"
+  const first = transportPreference || sticky || "direct"
   const order = first === "proxy" ? ["proxy", "direct"] : ["direct", "proxy"]
 
   let lastErr = null

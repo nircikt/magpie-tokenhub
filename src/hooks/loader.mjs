@@ -50,7 +50,9 @@
 //   所以不能「哪个字段有就用哪个」。
 
 import { createHash, randomUUID } from "node:crypto"
-import { appendFileSync } from "node:fs"
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
+import { homedir } from "node:os"
+import { join } from "node:path"
 
 import {
   AGENTS,
@@ -77,7 +79,7 @@ import {
   trimTranscriptByTokens,
 } from "../body.mjs"
 import { inlineRemoteImages } from "../images.mjs"
-import { collectCompletion, translateSse } from "../wire.mjs"
+import { collectCompletion, parseAnswerEnvelope, translateSse } from "../wire.mjs"
 import {
   classifyUpstream,
   isAuthCode,
@@ -89,7 +91,7 @@ import {
   toOpenAiError,
 } from "../errors.mjs"
 import { createPacer } from "../pacing.mjs"
-import { httpFetch } from "../net.mjs"
+import { httpFetch, setTransportPreference } from "../net.mjs"
 import { csrfCode } from "../login/cookie.mjs"
 
 // ── 上游常量（只在这里改）────────────────────────────────────────────
@@ -975,9 +977,21 @@ function hasVisibleContent(completion) {
   return content.trim() !== "" || reasoning.trim() !== "" || toolCalls.length > 0
 }
 
-function actionHeaders(action) {
+function actionHeaders(action, text = "") {
   const headers = {}
   if (action) headers["x-orcaterm-action"] = action
+  if (text) {
+    const parsed = safeCall(() => parseAnswerEnvelope(String(text)), null)
+    if (parsed) {
+      // 结构化信封：客户端可以 base64-decode 后直接渲染 question/options，
+      // 不用再从正文里猜。限制长度，避免超大头。
+      const payload = JSON.stringify({
+        action: parsed.action,
+        text: String(parsed.text ?? "").slice(0, 4000),
+      })
+      headers["x-tokenhub-envelope"] = Buffer.from(payload, "utf8").toString("base64").slice(0, 6000)
+    }
+  }
   return headers
 }
 
@@ -1006,6 +1020,64 @@ export function rateKeyOf(credKey) {
   return String(credKey ?? "").trim() || "*"
 }
 
+function rateStateFile() {
+  const dir = envAny("STATE_DIR") || join(homedir(), ".magpie-tokenhub")
+  return join(dir, "rate-cooldowns.json")
+}
+
+function rateStateEnabled() {
+  const flag = String(process.env.TOKENHUB_RATE_STATE ?? "").trim()
+  if (flag === "0") return false
+  if (flag === "1") return true
+  // node --test 默认不写用户目录；需要测持久化的用例显式 TOKENHUB_RATE_STATE=1。
+  return !process.env.NODE_TEST_CONTEXT
+}
+
+function rateStateKey(credKey) {
+  return createHash("sha256").update(rateKeyOf(credKey)).digest("hex").slice(0, 16)
+}
+
+function loadRateCooldowns() {
+  if (!rateStateEnabled()) return {}
+  try {
+    const file = rateStateFile()
+    if (!existsSync(file)) return {}
+    const raw = JSON.parse(readFileSync(file, "utf8"))
+    const out = {}
+    const now = Date.now()
+    for (const [key, until] of Object.entries(raw?.accounts ?? {})) {
+      if (Number(until) > now) out[key] = Number(until)
+    }
+    return out
+  } catch {
+    return {}
+  }
+}
+
+function saveRateCooldowns(accounts) {
+  if (!rateStateEnabled()) return
+  try {
+    const now = Date.now()
+    const keep = {}
+    for (const [key, until] of Object.entries(accounts ?? {})) {
+      if (Number(until) > now) keep[key] = Number(until)
+    }
+    const file = rateStateFile()
+    mkdirSync(join(file, ".."), { recursive: true })
+    writeFileSync(file, JSON.stringify({ accounts: keep, updatedAt: now }), { mode: 0o600 })
+  } catch {
+    /* 状态文件失败不能影响请求 */
+  }
+}
+
+/** 请求前把磁盘上的冷却恢复到 pacer（key 是账号哈希，不落原始身份）。 */
+function applyPersistedCooldown(state, cred) {
+  const until = Number(state?.rateCooldowns?.[rateStateKey(cred?.key)] ?? 0)
+  if (Number.isFinite(until) && until > Date.now()) {
+    safeCall(() => state.pacer.setCooldown(rateKeyOf(cred.key), until))
+  }
+}
+
 /** 罚整个账号（上游 429 是账号级窗口）。 */
 async function penalizeLane(state, cred, agent, retryAfterSec) {
   if (!state?.pacer || !cred?.key) return
@@ -1014,6 +1086,12 @@ async function penalizeLane(state, cred, agent, retryAfterSec) {
   const sec = Number(retryAfterSec)
   const ms = Number.isFinite(sec) && sec > 0 ? Math.min(sec, 300) * 1000 : undefined
   safeCall(() => state.pacer.penalize(rateKeyOf(cred.key), ms))
+  const key = rateStateKey(cred.key)
+  const until = Date.now() + (ms ?? 60_000)
+  safeCall(() => {
+    state.rateCooldowns[key] = until
+    saveRateCooldowns(state.rateCooldowns)
+  })
 }
 
 /** @deprecated 保留给旧调用点：等价于「罚默认车道」。新代码一律用 penalizeLane。 */
@@ -1125,6 +1203,7 @@ async function handleChat(args, creds, state) {
     //   `X-Magpie-Sign-In: expired` 头，卡片直接显示「需要重新登录」。
     return errorResponse(401, SIGN_IN_HINT, { code: "sign_in_required", signIn: "expired" })
   }
+  applyPersistedCooldown(state, cred)
 
   let prepared = prepareChat(body, { defaultAgent: state.defaultAgent })
   // 远程图片只在视觉模型上处理；失败/私网/超限会保留原 URL（body 里有明确占位）。
@@ -1469,14 +1548,14 @@ async function sendOnce(body, cred, prepared, state, agent) {
           "content-type": "text/event-stream; charset=utf-8",
           "cache-control": "no-cache",
           connection: "keep-alive",
-          ...actionHeaders(payload.action ? String(payload.action).toLowerCase() : actionOf(text)),
+          ...actionHeaders(payload.action ? String(payload.action).toLowerCase() : actionOf(text), text),
         }
         return new Response(completionToSse(payload, { model: prepared.model, includeUsage: prepared.includeUsage }), {
           status: 200,
           headers,
         })
       }
-      return jsonResponse(200, payload, actionHeaders(actionOf(text)))
+      return jsonResponse(200, payload, actionHeaders(actionOf(text), text))
     }
     // HTTP 200 + body code:429 —— 上游「打满 10 次/分」的唯一信号（假绿信封）。
     // 这里必须在 failureResponse 之前判：换了 agent 立刻能再打，比罚 60 秒快得多。
@@ -1556,7 +1635,7 @@ async function sendOnce(body, cred, prepared, state, agent) {
 
   const headerAction = String(res.headers?.get?.("x-orcaterm-action") ?? "").trim().toLowerCase()
   const action = /^(ask|review|done)$/.test(headerAction) ? headerAction : actionOf(peeked.head)
-  const extra = actionHeaders(action)
+  const extra = actionHeaders(action, peeked.head)
 
   // wire 的 onAction 是从「上游响应对象的 headers」上读的（见 wire.notifyAction），
   // 所以这里把「偷看过的字节流 + 意图头」重新包成一个 Response 交给它。
@@ -1572,6 +1651,7 @@ async function sendOnce(body, cred, prepared, state, agent) {
         includeUsage: prepared.includeUsage,
         idleMs: state.idleMs,
         promptTokens,
+        emitReasoning: prepared.thinking !== false,
       })
     } catch (err) {
       return errorResponse(502, redactUrl(`翻译上游 SSE 失败：${err?.message ?? err}`), { code: "wire_error" })
@@ -1590,7 +1670,11 @@ async function sendOnce(body, cred, prepared, state, agent) {
 
   let completion
   try {
-    completion = await collectCompletion(upstreamResponse, { model: prepared.model, promptTokens })
+    completion = await collectCompletion(upstreamResponse, {
+      model: prepared.model,
+      promptTokens,
+      emitReasoning: prepared.thinking !== false,
+    })
   } catch (err) {
     if (signal?.aborted) return errorResponse(499, "客户端已取消这次请求。", { code: "client_closed" })
     // collectCompletion 在「空流 / 只有结束标记 / 流里 [ERROR]」时会带 statusCode 抛出来，
@@ -1636,7 +1720,11 @@ async function sendOnce(body, cred, prepared, state, agent) {
 
   const completionAction =
     typeof completion?.action === "string" ? String(completion.action).toLowerCase() : action
-  return jsonResponse(200, completion, actionHeaders(completionAction))
+  return jsonResponse(
+    200,
+    completion,
+    actionHeaders(completionAction, completion?.choices?.[0]?.message?.content ?? ""),
+  )
 }
 
 /**
@@ -1667,9 +1755,11 @@ function resolveMinInterval(options = {}) {
  */
 export function loaderHook(input = {}, options = {}) {
   const minIntervalMs = resolveMinInterval(options)
+  setTransportPreference(options.transportPrefer)
   const state = {
     minIntervalMs,
     pacer: createPacer({ minIntervalMs, penaltyMs: PENALTY_MS }),
+    rateCooldowns: loadRateCooldowns(),
     sessionMode: options.sessionMode === "reuse" ? "reuse" : "fresh",
     sessions: new Map(),
     remoteImages: options.remoteImages !== false,

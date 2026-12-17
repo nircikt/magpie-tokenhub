@@ -252,6 +252,20 @@ function withConfig(base, options) {
   const windows = Array.isArray(base?.windows) ? [...base.windows] : []
   const extra = configWindow(options)
   if (extra) windows.push(extra)
+  const quota = windows.find((w) => w.name === QUOTA_NAME && Number.isFinite(w.limit) && w.limit > 0)
+  if (quota) {
+    const ratio = Number(quota.used ?? 0) / quota.limit
+    if (ratio >= 0.8) {
+      windows.push({
+        name: "额度预警",
+        display:
+          ratio >= 0.95
+            ? "本月额度已接近上限，后续请求可能直接 429"
+            : "本月额度已使用 80% 以上，请留意额度",
+        aside: true,
+      })
+    }
+  }
   // 2026-12-18 实测：高频调用后 DescribeUserBillingStatus 仍可能是 0/1000，
   // 说明它不是实时扣减；卡片上必须说清，避免用户拿它做实时额度判断。
   windows.push({

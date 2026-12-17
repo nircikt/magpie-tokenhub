@@ -428,3 +428,11 @@ test("event: error 的纯文本 data 也必须是显式错误，不能被丢掉"
     },
   )
 })
+
+test("emitReasoning=false：思考帧不输出，也不替换成正文", async () => {
+  const text = `${frameText({ reasoningContent: "想一下" })}${frameText({ content: "答案" })}`
+  const out = await readAll(translateSse(text, { model: "glm", emitReasoning: false }))
+  const frames = framesOf(out)
+  assert.equal(deltas(frames).some((d) => d.reasoning_content), false)
+  assert.equal(contentOf(frames), "答案")
+})

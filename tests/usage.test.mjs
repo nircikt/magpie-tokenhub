@@ -79,6 +79,17 @@ test("usageHook：有凭据时返回真实 hunyuan_ai 额度窗口", async () =>
   assert.deepEqual(report.windows[0], { name: "AI 问答", used: 230, remaining: 770, limit: 1000, unit: "次" })
 })
 
+test("usage：额度 ≥80% 时追加预警窗格", async () => {
+  const report = await usageHook({
+    fetchImpl: async () =>
+      new Response(
+        JSON.stringify(billingResponse([{ feature: "hunyuan_ai", quotaLimit: "1000", quotaUsed: "900" }])),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+  })(COOKIE_CREDS)
+  assert.ok(report.windows.some((w) => w.name === "额度预警" && /80%/.test(w.display)))
+})
+
 test("usageHook：请求抛错 / 读 body 抛错 / 非 200 都回退静态窗口", async () => {
   for (const fetchImpl of [
     async () => { throw new Error("socket hang up") },

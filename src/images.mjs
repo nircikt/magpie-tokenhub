@@ -10,6 +10,7 @@
 
 import { imageUrlOf } from "./body.mjs"
 import { httpFetch } from "./net.mjs"
+import { lookup as dnsLookup } from "node:dns/promises"
 
 const ALLOWED_MIME = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"])
 const MAX_BYTES = 10 * 1024 * 1024
@@ -33,6 +34,26 @@ function isBlockedHost(hostname) {
   if (a === 172 && b >= 16 && b <= 31) return true
   if (a === 192 && b === 168) return true
   return false
+}
+
+async function safeUrl(raw, lookup) {
+  let url
+  try {
+    url = new URL(raw)
+  } catch {
+    return null
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") return null
+  if (url.username || url.password || isBlockedHost(url.hostname)) return null
+  try {
+    const addrs = await lookup(url.hostname, { all: true })
+    if (!Array.isArray(addrs) || !addrs.length) return null
+    // DNS rebinding: 主机名看起来正常，但解析到私网地址也要拒绝。
+    if (addrs.some((a) => isBlockedHost(a?.address))) return null
+  } catch {
+    return null
+  }
+  return url
 }
 
 function mimeOf(bytes, header) {
@@ -60,7 +81,10 @@ function applyDataUri(part, dataUri) {
  * 就地替换 messages 里的远程图片 URL。返回同一个 messages 数组（便于调用方少写分支）。
  * 失败/超限/私网地址一律跳过，保留原 URL。
  */
-export async function inlineRemoteImages(messages, { fetchImpl = httpFetch, budgetMs = TOTAL_BUDGET_MS } = {}) {
+export async function inlineRemoteImages(
+  messages,
+  { fetchImpl = httpFetch, budgetMs = TOTAL_BUDGET_MS, lookup = dnsLookup } = {},
+) {
   const list = Array.isArray(messages) ? messages : []
   const seen = new Set()
   let count = 0
@@ -75,22 +99,31 @@ export async function inlineRemoteImages(messages, { fetchImpl = httpFetch, budg
       const raw = imageUrlOf(part)
       if (!raw || !/^https?:\/\//i.test(raw) || seen.has(raw)) continue
       seen.add(raw)
-      let url
-      try {
-        url = new URL(raw)
-      } catch {
-        continue
-      }
-      if (url.username || url.password || isBlockedHost(url.hostname)) continue
+      const url = await safeUrl(raw, lookup)
+      if (!url) continue
 
       const remaining = Math.min(REQUEST_TIMEOUT_MS, deadline - Date.now())
       if (remaining <= 0) return list
       try {
-        const res = await fetchImpl(raw, {
-          method: "GET",
-          signal: AbortSignal.timeout(remaining),
-          headers: { accept: "image/png,image/jpeg,image/webp,image/gif;q=0.9,*/*;q=0.1" },
-        })
+        let target = url.href
+        let res = null
+        for (let hop = 0; hop < 4; hop++) {
+          res = await fetchImpl(target, {
+            method: "GET",
+            redirect: "manual",
+            signal: AbortSignal.timeout(Math.max(1, Math.min(REQUEST_TIMEOUT_MS, deadline - Date.now()))),
+            headers: { accept: "image/png,image/jpeg,image/webp,image/gif;q=0.9,*/*;q=0.1" },
+          })
+          if (!res || res.status < 300 || res.status >= 400) break
+          const location = res.headers?.get?.("location")
+          if (!location) break
+          const next = await safeUrl(new URL(location, target).href, lookup)
+          if (!next) {
+            res = null
+            break
+          }
+          target = next.href
+        }
         if (!res || res.ok === false) continue
         const declared = Number(res.headers?.get?.("content-length") ?? 0)
         if (declared > MAX_BYTES) continue

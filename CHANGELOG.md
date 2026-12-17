@@ -1,3 +1,27 @@
+## 1.3.0 — 2026-12-18
+
+**剩余优化项：多账号隔离、冷却持久化、传输偏好、图片 SSRF、reasoning 门控、额度预警**
+
+1. **冷却持久化**：账号级 429 冷却写入 `STATE_DIR/rate-cooldowns.json`（只存账号哈希），
+   宿主重启后继续冷却，不会立刻再撞 429。
+2. **多账号隔离**：pacer 以账号为键；补双账号测试，确认一个账号冷却不影响另一个账号。
+3. **传输偏好**：新增 `transportPrefer` 选项（`""` / `direct` / `proxy`），可直接对比
+   腾讯国内端点直连与代理的 TTFB；空值保持原有自动/粘滞逻辑。
+4. **图片 SSRF 加固**：远程图片先解析 DNS，任一私网/链路本地 IP 直接拒绝；重定向改为
+   `manual` 并逐跳校验，防 DNS rebinding 与 302 跳私网。
+5. **reasoning 输出门控**：请求 `reasoning_effort:none` / `reasoning.enabled:false` 时，
+   流式与非流式都不再输出 `reasoning_content`，也不会把思考当正文兜底。
+6. **额度预警**：月度池 ≥80% 追加提示，≥95% 提示可能直接 429。
+7. **结构化信封头**：非流式 / JSON 路径在可解析时附带 `x-tokenhub-envelope`（base64
+   JSON，含 action 与可读正文），客户端不用从正文里猜 ask/review。
+8. **多账号测试与文档**：明确“单账号 10/min 是硬上限，多账号才扩容”；README/SPEC 同步。
+
+### 验证
+
+- `node --test --test-force-exit` → **331 通过 / 0 失败**
+- `node scripts/check.mjs` → **98 通过 / 0 警告 / 0 失败**
+- `node scripts/verify-release.mjs` → **7/7**
+
 ## 1.2.0 — 2026-12-18
 
 **真实压测结论落地：账号级限流 + 关闭 429 换道 + 默认并发 4**

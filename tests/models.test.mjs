@@ -327,7 +327,7 @@ test("package.json 的 magpie 元数据与源码一致", () => {
   assert.equal(typeof PKG.magpie.maxConcurrency, "number")
   // 运行时开关：sessionMode / maxConcurrency / remoteImages / lane / maxPreSendWaitMs
   const optionKeys = Object.keys(PKG.magpie.options ?? {})
-  for (const key of ["sessionMode", "maxConcurrency", "remoteImages", "lane", "maxPreSendWaitMs"]) {
+  for (const key of ["sessionMode", "maxConcurrency", "remoteImages", "lane", "transportPrefer", "maxPreSendWaitMs"]) {
     assert.ok(optionKeys.includes(key), `magpie.options 缺少 ${key}`)
   }
   assert.equal(modelSpecs().length, 9)
